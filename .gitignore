@@ -14,6 +14,7 @@ venv/
 ENV/
 env/
 *.egg-info/
+*.egg
 dist/
 build/
 

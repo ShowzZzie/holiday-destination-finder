@@ -194,7 +194,7 @@ def main(origin, start, end, trip_length, providers, top_n: int = 10):
 
         # If still no currency -> fallback
         if not os.getenv("USER_LOCAL_CURRENCY"):
-            fallback = "PLN"
+            fallback = "EUR"
             os.environ["USER_LOCAL_CURRENCY"] = fallback
             logger.info(f"[main] Fallback USER_LOCAL_CURRENCY set to '{fallback}'")
 

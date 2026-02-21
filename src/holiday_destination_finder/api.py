@@ -178,11 +178,10 @@ app = FastAPI(title="Holiday Destination Finder API")
 
 # CORS configuration - restrict to known frontend origins
 _default_origins = [
-    "https://holiday-destination-finder.vercel.app",
     "http://localhost:3000",
     "http://127.0.0.1:3000",
 ]
-# Allow override via environment variable (comma-separated list)
+# Override via environment variable (comma-separated list) for production
 _env_origins = os.getenv("CORS_ORIGINS")
 _allowed_origins = _env_origins.split(",") if _env_origins else _default_origins
 

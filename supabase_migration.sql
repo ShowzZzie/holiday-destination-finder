@@ -1,5 +1,5 @@
 -- Supabase Migration Script for Holiday Destination Finder
--- Run this in Supabase SQL Editor: https://cerlvjwbausxbkeppqrq.supabase.co/project/_/sql/new
+-- Run this in Supabase SQL Editor: https://YOUR_PROJECT.supabase.co/project/_/sql/new
 
 -- Create search_results table
 CREATE TABLE IF NOT EXISTS search_results (
@@ -89,7 +89,7 @@ CREATE POLICY "Allow all operations on hidden_searches" ON hidden_searches
 
 
 -- Migration: Add per-user custom names and soft delete for saved searches
--- Run this in Supabase SQL Editor: https://cerlvjwbausxbkeppqrq.supabase.co/project/_/sql/new
+-- Run this in Supabase SQL Editor: https://YOUR_PROJECT.supabase.co/project/_/sql/new
 
 -- Add custom_name and deleted_at to saved_searches table
 ALTER TABLE saved_searches 

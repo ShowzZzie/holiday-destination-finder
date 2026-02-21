@@ -247,5 +247,4 @@ def get_best_offer_in_window(origin: str, destination: str, from_date: str, to_d
 if __name__ == "__main__":
     from holiday_destination_finder.config import setup_logging
     setup_logging("DEBUG")
-    logger.info(f"Token: {get_amadeus_token()}")
     logger.info(f"Results: {get_best_offer_in_window('WRO', 'CTA', '2026-01-16', '2026-01-27', 7)}")
