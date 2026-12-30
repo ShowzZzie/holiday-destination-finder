@@ -261,7 +261,7 @@ def _best_positioning_out(home: str, hub: str, longhaul_depart: datetime, cache)
                            if f.legs[-1].arrival_datetime <= latest_arrival]
             if candidates:
                 break
-    return min(candidates, key=lambda l: l.price) if candidates else None
+    return min(candidates, key=lambda l: (l.price, l.duration_min or 0)) if candidates else None
 
 
 def _best_positioning_back(home: str, hub: str, longhaul_arrive: datetime, cache) -> Leg | None:
@@ -277,7 +277,7 @@ def _best_positioning_back(home: str, hub: str, longhaul_arrive: datetime, cache
                            if f.legs[0].departure_datetime >= earliest_dep]
             if candidates:
                 break
-    return min(candidates, key=lambda l: l.price) if candidates else None
+    return min(candidates, key=lambda l: (l.price, l.duration_min or 0)) if candidates else None
 
 
 # ----------------------------------------------------------------- search
@@ -356,15 +356,19 @@ def search_alt_origins(
 
     def pick(flights: list):
         """Cheapest long-haul fare within the journey-time limit, if any."""
-        if max_flight_hours is None:
-            return flights[0] if flights else None
-        limit = max_flight_hours * 60
-        return next((f for f in flights if f.duration <= limit), None)
+        if max_flight_hours is not None:
+            flights = [f for f in flights if f.duration <= max_flight_hours * 60]
+        # cheapest first; on equal price, the shorter flight
+        return min(flights, key=lambda f: (f.price, f.duration), default=None)
+
+    reasons: dict[str, str] = {}
 
     # 2. Positioning searches for each hub (needs long-haul times first).
     def build(origin: str) -> Option | None:
         out = pick(cache(origin, destination, depart))
         if out is None:
+            reasons[origin] = (f"no flight to {destination}"
+                               + (f" within {max_flight_hours:g}h" if max_flight_hours else ""))
             return None
         lh_out = _flight_leg(out)
         legs: list[Leg] = []
@@ -375,6 +379,7 @@ def search_alt_origins(
         if not is_home:
             pos_out = _best_positioning_out(home, origin, datetime.fromisoformat(lh_out.depart), cache)
             if pos_out is None:
+                reasons[origin] = f"no way found to get from {home} to {origin} in time"
                 return None
             legs.append(pos_out)
             if pos_out.kind == "flight" and \
@@ -386,6 +391,8 @@ def search_alt_origins(
         if return_date:
             back = pick(cache(destination, origin, return_date))
             if back is None:
+                reasons[origin] = (f"no flight back from {destination}"
+                                   + (f" within {max_flight_hours:g}h" if max_flight_hours else ""))
                 return None
             lh_back = _flight_leg(back)
             legs.append(lh_back)
@@ -393,6 +400,7 @@ def search_alt_origins(
             if not is_home:
                 pos_back = _best_positioning_back(home, origin, datetime.fromisoformat(lh_back.arrive), cache)
                 if pos_back is None:
+                    reasons[origin] = f"no way found to get home from {origin}"
                     return None
                 legs.append(pos_back)
                 if pos_back.kind == "flight" and \
@@ -440,6 +448,10 @@ def search_alt_origins(
         "searches": len(_cache),
         "failed_searches": [f"{o}-{d} {day.isoformat()}" for o, d, day in sorted(failed)],
         "missing_origins": [o for o in origins if o not in {x.origin for x in options}],
+        "missing_reasons": {
+            o: ("Google search failed" if any(k[0] == o or k[1] == o for k in failed) else reasons.get(o, "no result"))
+            for o in origins if o not in {x.origin for x in options}
+        },
         "elapsed_s": round(time.time() - started, 1),
     }
 
@@ -472,6 +484,7 @@ if __name__ == "__main__":
             for w in o["warnings"]:
                 print(f"         ! {w}")
         if r["missing_origins"]:
-            print("  no result:", ", ".join(r["missing_origins"]))
+            for o, why in r["missing_reasons"].items():
+                print(f"  no result for {o}: {why}")
         if r["failed_searches"]:
             print("  failed searches:", ", ".join(r["failed_searches"]))

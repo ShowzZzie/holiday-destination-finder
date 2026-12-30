@@ -273,7 +273,9 @@ export default function HubsPage() {
               {result.searches} searches in {result.elapsed_s}s.
               {result.max_flight_hours ? ` Long-haul flights capped at ${result.max_flight_hours}h.` : ''} Prices are Google Flights cheapest fares, return trips
               priced as two one-ways.
-              {result.missing_origins.length > 0 && <> No result for: {result.missing_origins.join(', ')}.</>}
+              {result.missing_origins.length > 0 && (
+                <> No result for {result.missing_origins.map((o) => `${o} (${result.missing_reasons?.[o] ?? 'no result'})`).join(', ')}.</>
+              )}
               {result.failed_searches.length > 0 && (
                 <> {result.failed_searches.length} searches failed (Google rate limit); run again later to fill them in.</>
               )}

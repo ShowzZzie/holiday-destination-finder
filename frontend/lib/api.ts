@@ -422,6 +422,7 @@ export interface AltOriginResult {
   searches: number;
   failed_searches: string[];
   missing_origins: string[];
+  missing_reasons: Record<string, string>;
   elapsed_s: number;
 }
 
