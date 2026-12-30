@@ -1,0 +1,467 @@
+"""Alternative-origin search.
+
+Answers: "I know where I'm going. Is it cheaper to leave from a bigger hub
+instead of my home airport, once I count getting to that hub?"
+
+For a home airport, a destination and dates, it prices the direct option
+from home and every hub in HUBS, adds the positioning leg (ground transport
+or a separate flight to the hub), and ranks by total door-to-door cost.
+
+All prices come from Google Flights via the `fli` library. A return trip is
+priced as two one-ways (outbound + inbound), which is how separate tickets
+from different hubs would be bought anyway.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import pickle
+import threading
+import time
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, asdict
+from datetime import date, datetime, timedelta
+
+from fli.models import (
+    Airport,
+    FlightSearchFilters,
+    FlightSegment,
+    PassengerInfo,
+    SeatType,
+    SortBy,
+    TripType,
+)
+from fli.search import SearchFlights
+
+logger = logging.getLogger(__name__)
+
+CURRENCY = "PLN"
+
+# Big European airports with strong long-haul / Asia service.
+HUBS: dict[str, str] = {
+    "WAW": "Warsaw",
+    "PRG": "Prague",
+    "VIE": "Vienna",
+    "BUD": "Budapest",
+    "BER": "Berlin",
+    "FRA": "Frankfurt",
+    "MUC": "Munich",
+    "AMS": "Amsterdam",
+    "CDG": "Paris",
+    "LHR": "London",
+    "ZRH": "Zurich",
+    "CPH": "Copenhagen",
+    "ARN": "Stockholm",
+    "HEL": "Helsinki",
+    "IST": "Istanbul",
+}
+
+# Ground options from a home airport to a hub: (mode, typical one-way price in
+# PLN, door-to-door hours). Rough figures for a ticket bought a few weeks
+# ahead (FlixBus / PKP / Leo Express / RegioJet); good enough to rank options,
+# not a quote. Hubs missing here are reached by a positioning flight only.
+GROUND: dict[str, dict[str, tuple[str, int, float]]] = {
+    "WRO": {
+        "PRG": ("bus", 90, 4.5),
+        "BER": ("bus", 100, 5.0),
+        "WAW": ("train", 110, 4.0),
+        "VIE": ("bus", 150, 7.0),
+        "BUD": ("bus", 180, 9.5),
+        "MUC": ("bus", 200, 10.5),
+    },
+}
+
+# Minimum time between arriving on a positioning leg and the long-haul
+# departure (self-transfer, separate tickets, bags re-checked).
+MIN_CONNECTION = timedelta(hours=4)
+# Ground transport is assumed to get you there this long before departure.
+GROUND_BUFFER = timedelta(hours=3)
+
+_MAX_WORKERS = 3
+
+# Google soft-blocks bursts (it starts answering with empty pages). Keep a
+# global gap between requests and cache answers on disk, so a repeated or
+# overlapping search costs nothing.
+_MIN_GAP_S = float(os.environ.get("HDF_FLI_MIN_GAP_S", "1.2"))
+_CACHE_TTL_S = int(os.environ.get("HDF_FLI_CACHE_TTL_S", str(6 * 3600)))
+_CACHE_DIR = Path(os.environ.get("HDF_CACHE_DIR", Path.home() / ".cache" / "hdf" / "fli"))
+_pace_lock = threading.Lock()
+_last_call = 0.0
+
+
+def _pace() -> None:
+    global _last_call
+    with _pace_lock:
+        wait = _last_call + _MIN_GAP_S - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        _last_call = time.time()
+
+
+def _cache_path(origin: str, destination: str, day: date) -> Path:
+    key = f"{origin}-{destination}-{day.isoformat()}-{CURRENCY}"
+    return _CACHE_DIR / (hashlib.sha1(key.encode()).hexdigest()[:16] + ".pkl")
+
+
+def _cache_get(origin: str, destination: str, day: date):
+    p = _cache_path(origin, destination, day)
+    try:
+        if time.time() - p.stat().st_mtime < _CACHE_TTL_S:
+            with p.open("rb") as fh:
+                return pickle.load(fh)
+    except (OSError, pickle.PickleError, EOFError, AttributeError):
+        pass
+    return None
+
+
+def _cache_put(origin: str, destination: str, day: date, value) -> None:
+    try:
+        _CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = _cache_path(origin, destination, day).with_suffix(".tmp")
+        with tmp.open("wb") as fh:
+            pickle.dump(value, fh)
+        tmp.replace(_cache_path(origin, destination, day))
+    except OSError as e:
+        logger.debug(f"[alt_origin] cache write failed: {e}")
+
+
+@dataclass
+class Leg:
+    kind: str  # "flight" | "bus" | "train"
+    origin: str
+    destination: str
+    price: float
+    depart: str | None = None  # ISO datetime, flights only
+    arrive: str | None = None
+    airlines: list[str] = field(default_factory=list)
+    stops: int = 0
+    duration_min: int | None = None
+    route: str = ""  # e.g. "PRG-SHJ-BKK"
+    booking_url: str | None = None
+    estimate: bool = False  # ground prices are estimates
+
+
+@dataclass
+class Option:
+    origin: str  # departure airport of the long-haul ticket
+    origin_city: str
+    is_home: bool
+    total: float
+    savings_vs_home: float | None
+    extra_hours_vs_home: float | None
+    door_to_door_hours: float
+    legs: list[Leg]
+    warnings: list[str] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------- flights
+
+def _airport(code: str) -> Airport:
+    try:
+        return getattr(Airport, code.upper())
+    except AttributeError as e:
+        raise ValueError(f"Unknown airport code: {code}") from e
+
+
+class SearchFailed(Exception):
+    """Google Flights did not answer (blocked, rate-limited or changed)."""
+
+
+def _search_one_way(origin: str, destination: str, day: date, top_n: int = 10, retries: int = 3):
+    """Cheapest one-way flights as a list of fli FlightResult.
+
+    Returns [] when Google answered with no flights; raises SearchFailed when
+    every attempt errored, so callers can tell "no route" from "no answer".
+    """
+    filters = FlightSearchFilters(
+        trip_type=TripType.ONE_WAY,
+        passenger_info=PassengerInfo(adults=1),
+        flight_segments=[
+            FlightSegment(
+                departure_airport=[[_airport(origin), 0]],
+                arrival_airport=[[_airport(destination), 0]],
+                travel_date=day.isoformat(),
+            )
+        ],
+        seat_type=SeatType.ECONOMY,
+        sort_by=SortBy.CHEAPEST,
+    )
+    cached = _cache_get(origin, destination, day)
+    if cached is not None:
+        return cached
+    for attempt in range(retries + 1):
+        _pace()
+        try:
+            res = SearchFlights().search(filters, top_n=top_n, currency=CURRENCY) or []
+            res = [r for r in res if r.price is not None]
+            _cache_put(origin, destination, day, res)
+            return res
+        except Exception as e:  # network, parse or 429
+            logger.warning(f"[alt_origin] {origin}->{destination} {day} attempt {attempt + 1}: {e}")
+            time.sleep(5 * (attempt + 1))
+    raise SearchFailed(f"{origin}->{destination} {day}")
+
+
+def _booking_url(flight) -> str | None:
+    try:
+        return SearchFlights().build_flight_booking_url(flight, currency=CURRENCY)
+    except Exception:
+        return None
+
+
+def _flight_leg(f) -> Leg:
+    codes = [f.legs[0].departure_airport.name.lstrip("_")] + [
+        l.arrival_airport.name.lstrip("_") for l in f.legs
+    ]
+    airlines: list[str] = []
+    for l in f.legs:
+        a = l.airline.name.lstrip("_")
+        if a not in airlines:
+            airlines.append(a)
+    return Leg(
+        kind="flight",
+        origin=codes[0],
+        destination=codes[-1],
+        price=float(f.price),
+        depart=f.legs[0].departure_datetime.isoformat(),
+        arrive=f.legs[-1].arrival_datetime.isoformat(),
+        airlines=airlines,
+        stops=f.stops,
+        duration_min=f.duration,
+        route="-".join(codes),
+        booking_url=_booking_url(f),
+    )
+
+
+# ------------------------------------------------------------ positioning
+
+def _ground_leg(home: str, hub: str, reverse: bool = False) -> Leg | None:
+    g = GROUND.get(home, {}).get(hub)
+    if not g:
+        return None
+    mode, price, hours = g
+    o, d = (hub, home) if reverse else (home, hub)
+    return Leg(kind=mode, origin=o, destination=d, price=float(price),
+               duration_min=int(hours * 60), route=f"{o}-{d}", estimate=True)
+
+
+def _best_positioning_out(home: str, hub: str, longhaul_depart: datetime, cache) -> Leg | None:
+    """Cheapest way to be at `hub` in time for `longhaul_depart`."""
+    candidates: list[Leg] = []
+    g = _ground_leg(home, hub)
+    if g:
+        candidates.append(g)
+    if not candidates:  # no ground option: position by air
+        latest_arrival = longhaul_depart - MIN_CONNECTION
+        for day in (latest_arrival.date(), latest_arrival.date() - timedelta(days=1)):
+            candidates += [_flight_leg(f) for f in cache(home, hub, day)
+                           if f.legs[-1].arrival_datetime <= latest_arrival]
+            if candidates:
+                break
+    return min(candidates, key=lambda l: l.price) if candidates else None
+
+
+def _best_positioning_back(home: str, hub: str, longhaul_arrive: datetime, cache) -> Leg | None:
+    """Cheapest way home from `hub` after landing at `longhaul_arrive`."""
+    candidates: list[Leg] = []
+    g = _ground_leg(home, hub, reverse=True)
+    if g:
+        candidates.append(g)
+    if not candidates:
+        earliest_dep = longhaul_arrive + MIN_CONNECTION
+        for day in (earliest_dep.date(), earliest_dep.date() + timedelta(days=1)):
+            candidates += [_flight_leg(f) for f in cache(hub, home, day)
+                           if f.legs[0].departure_datetime >= earliest_dep]
+            if candidates:
+                break
+    return min(candidates, key=lambda l: l.price) if candidates else None
+
+
+# ----------------------------------------------------------------- search
+
+def _hours_between(a: str, b: str) -> float:
+    return (datetime.fromisoformat(b) - datetime.fromisoformat(a)).total_seconds() / 3600
+
+
+def _outbound_hours(pos: Leg | None, lh: Leg) -> float:
+    lh_hours = (lh.duration_min or 0) / 60
+    if pos is None:
+        return lh_hours
+    if pos.kind == "flight":
+        return _hours_between(pos.depart, lh.arrive)
+    # ground: travel time + buffer before departure, then the flight
+    return (pos.duration_min or 0) / 60 + GROUND_BUFFER.total_seconds() / 3600 + lh_hours
+
+
+def _inbound_hours(lh: Leg, pos: Leg | None) -> float:
+    lh_hours = (lh.duration_min or 0) / 60
+    if pos is None:
+        return lh_hours
+    if pos.kind == "flight":
+        return _hours_between(lh.depart, pos.arrive)
+    return lh_hours + GROUND_BUFFER.total_seconds() / 3600 + (pos.duration_min or 0) / 60
+
+
+def search_alt_origins(
+    home: str,
+    destination: str,
+    depart: date,
+    return_date: date | None = None,
+    hubs: list[str] | None = None,
+) -> dict:
+    """Compare flying from `home` against flying from each hub.
+
+    Returns a dict with `options` (sorted by total, cheapest first), the
+    `home_option` (or None if no direct price was found) and search metadata.
+    """
+    home = home.upper()
+    destination = destination.upper()
+    _airport(home)
+    _airport(destination)
+    hub_list = [h.upper() for h in (hubs or list(HUBS))]
+    hub_list = [h for h in hub_list if h not in (home, destination)]
+    for h in hub_list:
+        _airport(h)
+
+    started = time.time()
+    _cache: dict[tuple[str, str, date], list] = {}
+
+    failed: set[tuple[str, str, date]] = set()
+
+    def fetch(o: str, d: str, day: date) -> list:
+        try:
+            return _search_one_way(o, d, day)
+        except SearchFailed:
+            failed.add((o, d, day))
+            return []
+
+    def cache(o: str, d: str, day: date):
+        key = (o, d, day)
+        if key not in _cache:
+            _cache[key] = fetch(o, d, day)
+        return _cache[key]
+
+    # 1. Long-haul searches (home + every hub), both directions, in parallel.
+    origins = [home] + hub_list
+    jobs = [(o, destination, depart) for o in origins]
+    if return_date:
+        jobs += [(destination, o, return_date) for o in origins]
+    with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as ex:
+        for key, res in zip(jobs, ex.map(lambda j: fetch(*j), jobs)):
+            _cache[key] = res
+
+    # 2. Positioning searches for each hub (needs long-haul times first).
+    def build(origin: str) -> Option | None:
+        out = cache(origin, destination, depart)
+        if not out:
+            return None
+        lh_out = _flight_leg(out[0])
+        legs: list[Leg] = []
+        warnings: list[str] = []
+        is_home = origin == home
+
+        pos_out = None
+        if not is_home:
+            pos_out = _best_positioning_out(home, origin, datetime.fromisoformat(lh_out.depart), cache)
+            if pos_out is None:
+                return None
+            legs.append(pos_out)
+            if pos_out.kind == "flight" and \
+                    datetime.fromisoformat(pos_out.arrive).date() < datetime.fromisoformat(lh_out.depart).date():
+                warnings.append(f"Overnight in {HUBS.get(origin, origin)} before the flight")
+        legs.append(lh_out)
+        hours = _outbound_hours(pos_out, lh_out)
+
+        if return_date:
+            back = cache(destination, origin, return_date)
+            if not back:
+                return None
+            lh_back = _flight_leg(back[0])
+            legs.append(lh_back)
+            pos_back = None
+            if not is_home:
+                pos_back = _best_positioning_back(home, origin, datetime.fromisoformat(lh_back.arrive), cache)
+                if pos_back is None:
+                    return None
+                legs.append(pos_back)
+                if pos_back.kind == "flight" and \
+                        datetime.fromisoformat(pos_back.depart).date() > datetime.fromisoformat(lh_back.arrive).date():
+                    warnings.append(f"Overnight in {HUBS.get(origin, origin)} on the way back")
+            hours += _inbound_hours(lh_back, pos_back)
+
+        if not is_home:
+            warnings.append("Separate tickets: a delay on one leg is not covered by the other")
+        if any(l.estimate for l in legs):
+            warnings.append("Bus/train price is an estimate")
+
+        return Option(
+            origin=origin,
+            origin_city=HUBS.get(origin, origin),
+            is_home=is_home,
+            total=round(sum(l.price for l in legs), 2),
+            savings_vs_home=None,
+            extra_hours_vs_home=None,
+            door_to_door_hours=round(hours, 1),
+            legs=legs,
+            warnings=warnings,
+        )
+
+    with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as ex:
+        options = [o for o in ex.map(build, origins) if o is not None]
+
+    home_opt = next((o for o in options if o.is_home), None)
+    if home_opt:
+        for o in options:
+            o.savings_vs_home = round(home_opt.total - o.total, 2)
+            o.extra_hours_vs_home = round(o.door_to_door_hours - home_opt.door_to_door_hours, 1)
+    options.sort(key=lambda o: o.total)
+
+    return {
+        "home": home,
+        "destination": destination,
+        "depart": depart.isoformat(),
+        "return_date": return_date.isoformat() if return_date else None,
+        "currency": CURRENCY,
+        "home_option": asdict(home_opt) if home_opt else None,
+        "options": [asdict(o) for o in options],
+        "hubs_searched": hub_list,
+        "searches": len(_cache),
+        "failed_searches": [f"{o}-{d} {day.isoformat()}" for o, d, day in sorted(failed)],
+        "missing_origins": [o for o in origins if o not in {x.origin for x in options}],
+        "elapsed_s": round(time.time() - started, 1),
+    }
+
+
+if __name__ == "__main__":
+    import argparse
+    import json
+
+    p = argparse.ArgumentParser(description="Compare home airport vs big hubs for one destination")
+    p.add_argument("home")
+    p.add_argument("destination")
+    p.add_argument("depart", type=date.fromisoformat)
+    p.add_argument("return_date", nargs="?", type=date.fromisoformat)
+    p.add_argument("--json", action="store_true")
+    a = p.parse_args()
+    r = search_alt_origins(a.home, a.destination, a.depart, a.return_date)
+    if a.json:
+        print(json.dumps(r, indent=2))
+    else:
+        print(f"{r['home']} -> {r['destination']} {r['depart']} {r['return_date'] or '(one-way)'}  "
+              f"[{r['searches']} searches, {r['elapsed_s']}s]")
+        for o in r["options"]:
+            s = o["savings_vs_home"]
+            s = f"{s:+.0f}" if s is not None else "n/a"
+            x = o["extra_hours_vs_home"]
+            x = f"{x:+.1f}h" if x is not None else ""
+            route = " | ".join(f"{l['kind']} {l['route']} {l['price']:.0f}" for l in o["legs"])
+            print(f"  {o['origin']:4} {o['total']:7.0f} {r['currency']}  save {s:>6}  {x:>7}  {route}")
+            for w in o["warnings"]:
+                print(f"         ! {w}")
+        if r["missing_origins"]:
+            print("  no result:", ", ".join(r["missing_origins"]))
+        if r["failed_searches"]:
+            print("  failed searches:", ", ".join(r["failed_searches"]))
