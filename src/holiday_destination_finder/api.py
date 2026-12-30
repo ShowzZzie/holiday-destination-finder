@@ -1106,6 +1106,7 @@ def alt_origin(
     departure: date = Query(..., description="Outbound date (YYYY-MM-DD)"),
     return_date: Optional[date] = Query(None, alias="return", description="Return date (YYYY-MM-DD), omit for one-way"),
     hubs: Optional[str] = Query(None, description="Comma-separated hub IATA codes; defaults to the built-in hub list"),
+    max_hours: Optional[float] = Query(None, gt=0, le=72, description="Max duration of each long-haul flight, in hours"),
 ):
     """
     Compare flying from the home airport against big European hubs, including
@@ -1130,6 +1131,6 @@ def alt_origin(
             raise HTTPException(status_code=422, detail="Hubs must be comma-separated IATA codes")
 
     try:
-        return search_alt_origins(home, destination, departure, return_date, hub_list)
+        return search_alt_origins(home, destination, departure, return_date, hub_list, max_flight_hours=max_hours)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))

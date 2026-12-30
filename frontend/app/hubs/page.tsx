@@ -119,6 +119,7 @@ export default function HubsPage() {
   const [departure, setDeparture] = useState('');
   const [returnDate, setReturnDate] = useState('');
   const [hubs, setHubs] = useState<string[]>(DEFAULT_HUBS);
+  const [maxHours, setMaxHours] = useState('24');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<AltOriginResult | null>(null);
@@ -146,6 +147,7 @@ export default function HubsPage() {
           departure,
           returnDate: returnDate || undefined,
           hubs,
+          maxHours: maxHours ? Number(maxHours) : undefined,
         },
         ctrl.signal,
       );
@@ -191,7 +193,20 @@ export default function HubsPage() {
             <input type="date" className={input} value={returnDate} min={departure || undefined} onChange={(e) => setReturnDate(e.target.value)} />
           </label>
 
-          <div className="col-span-2 md:col-span-4">
+          <label className="text-sm text-gray-700 dark:text-gray-300 col-span-2 md:col-span-1">
+            Max flight time (hours)
+            <input
+              type="number"
+              min={1}
+              max={72}
+              className={input}
+              value={maxHours}
+              placeholder="no limit"
+              onChange={(e) => setMaxHours(e.target.value)}
+            />
+          </label>
+
+          <div className="col-span-2 md:col-span-3">
             <div className="text-sm text-gray-700 dark:text-gray-300 mb-1.5">Hubs to check</div>
             <div className="flex flex-wrap gap-1.5">
               {DEFAULT_HUBS.map((h) => (
@@ -255,7 +270,8 @@ export default function HubsPage() {
             </div>
 
             <p className="mt-4 text-xs text-gray-500 dark:text-gray-400">
-              {result.searches} searches in {result.elapsed_s}s. Prices are Google Flights cheapest fares, return trips
+              {result.searches} searches in {result.elapsed_s}s.
+              {result.max_flight_hours ? ` Long-haul flights capped at ${result.max_flight_hours}h.` : ''} Prices are Google Flights cheapest fares, return trips
               priced as two one-ways.
               {result.missing_origins.length > 0 && <> No result for: {result.missing_origins.join(', ')}.</>}
               {result.failed_searches.length > 0 && (

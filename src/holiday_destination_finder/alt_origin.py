@@ -311,6 +311,7 @@ def search_alt_origins(
     depart: date,
     return_date: date | None = None,
     hubs: list[str] | None = None,
+    max_flight_hours: float | None = None,
 ) -> dict:
     """Compare flying from `home` against flying from each hub.
 
@@ -353,12 +354,19 @@ def search_alt_origins(
         for key, res in zip(jobs, ex.map(lambda j: fetch(*j), jobs)):
             _cache[key] = res
 
+    def pick(flights: list):
+        """Cheapest long-haul fare within the journey-time limit, if any."""
+        if max_flight_hours is None:
+            return flights[0] if flights else None
+        limit = max_flight_hours * 60
+        return next((f for f in flights if f.duration <= limit), None)
+
     # 2. Positioning searches for each hub (needs long-haul times first).
     def build(origin: str) -> Option | None:
-        out = cache(origin, destination, depart)
-        if not out:
+        out = pick(cache(origin, destination, depart))
+        if out is None:
             return None
-        lh_out = _flight_leg(out[0])
+        lh_out = _flight_leg(out)
         legs: list[Leg] = []
         warnings: list[str] = []
         is_home = origin == home
@@ -376,10 +384,10 @@ def search_alt_origins(
         hours = _outbound_hours(pos_out, lh_out)
 
         if return_date:
-            back = cache(destination, origin, return_date)
-            if not back:
+            back = pick(cache(destination, origin, return_date))
+            if back is None:
                 return None
-            lh_back = _flight_leg(back[0])
+            lh_back = _flight_leg(back)
             legs.append(lh_back)
             pos_back = None
             if not is_home:
@@ -425,6 +433,7 @@ def search_alt_origins(
         "depart": depart.isoformat(),
         "return_date": return_date.isoformat() if return_date else None,
         "currency": CURRENCY,
+        "max_flight_hours": max_flight_hours,
         "home_option": asdict(home_opt) if home_opt else None,
         "options": [asdict(o) for o in options],
         "hubs_searched": hub_list,
@@ -444,9 +453,10 @@ if __name__ == "__main__":
     p.add_argument("destination")
     p.add_argument("depart", type=date.fromisoformat)
     p.add_argument("return_date", nargs="?", type=date.fromisoformat)
+    p.add_argument("--max-hours", type=float, help="Max duration of each long-haul flight, hours")
     p.add_argument("--json", action="store_true")
     a = p.parse_args()
-    r = search_alt_origins(a.home, a.destination, a.depart, a.return_date)
+    r = search_alt_origins(a.home, a.destination, a.depart, a.return_date, max_flight_hours=a.max_hours)
     if a.json:
         print(json.dumps(r, indent=2))
     else:

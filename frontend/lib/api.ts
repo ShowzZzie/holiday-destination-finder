@@ -415,6 +415,7 @@ export interface AltOriginResult {
   depart: string;
   return_date: string | null;
   currency: string;
+  max_flight_hours: number | null;
   home_option: AltOriginOption | null;
   options: AltOriginOption[];
   hubs_searched: string[];
@@ -430,6 +431,7 @@ export async function searchAltOrigins(params: {
   departure: string;
   returnDate?: string;
   hubs?: string[];
+  maxHours?: number;
 }, signal?: AbortSignal): Promise<AltOriginResult> {
   const qs = new URLSearchParams({
     home: params.home,
@@ -438,6 +440,7 @@ export async function searchAltOrigins(params: {
   });
   if (params.returnDate) qs.set('return', params.returnDate);
   if (params.hubs && params.hubs.length) qs.set('hubs', params.hubs.join(','));
+  if (params.maxHours) qs.set('max_hours', String(params.maxHours));
 
   const response = await fetch(`${API_BASE_URL}/alt-origin?${qs.toString()}`, {
     headers: getAuthHeaders(),
