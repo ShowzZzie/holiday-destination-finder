@@ -296,7 +296,7 @@ export default function HubsPage() {
           <section className="mt-6">
             {result.bot_check && (
               <div className="mb-3 p-3 rounded-md bg-amber-50 dark:bg-amber-900/30 text-amber-800 dark:text-amber-300 text-sm">
-                Google showed a bot check, so the search stopped early and some airports are missing. Wait a while
+                Google showed a bot check or kept returning blank pages, so the search stopped early and some airports are missing. Wait a while
                 before searching again.
               </div>
             )}

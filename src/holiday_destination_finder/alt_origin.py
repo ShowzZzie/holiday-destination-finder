@@ -241,6 +241,9 @@ class BotCheck(Exception):
 
 
 _bot_check = threading.Event()
+_blank_lock = threading.Lock()
+_blank_streak = 0
+_MAX_BLANK_STREAK = 3  # fetches in a row with no usable page => treat as blocked
 
 _CHEAPEST_TAB_TFS_FIELD = bytes.fromhex("82010b08feffffffffffffffff01")
 _CHEAPEST_TAB_TFU = "EgoIABAAGAAgAigB"
@@ -281,6 +284,12 @@ def _fetch_cheapest_tab(filters: FlightSearchFilters) -> list | None:
             _bot_check.set()
             logger.warning("[alt_origin] Google served a 'Verifying...' bot check; stopping this search")
             raise BotCheck("Google asked for a bot check")
+    global _blank_streak
+    with _blank_lock:
+        _blank_streak = 0 if inner is not None else _blank_streak + 1
+        if _blank_streak >= _MAX_BLANK_STREAK:
+            _bot_check.set()
+            logger.warning("[alt_origin] Google keeps returning blank pages; stopping this search")
     if inner is None:
         return None
     try:
@@ -423,6 +432,8 @@ def search_alt_origins(
 
     started = time.time()
     _bot_check.clear()
+    global _blank_streak
+    _blank_streak = 0
     _cache: dict[tuple[str, str, date], list] = {}
 
     failed: set[tuple[str, str, date]] = set()
@@ -643,7 +654,7 @@ if __name__ == "__main__":
                     if "self-transfer" in w or "Overnight" in w:
                         print(f"           ! {w}")
         if r.get("bot_check"):
-            print("  ! Google showed a bot check, so the search stopped early. Try again later.")
+            print("  ! Google showed a bot check or blank pages, so the search stopped early. Try again later.")
         if r["missing_origins"]:
             for o, why in r["missing_reasons"].items():
                 print(f"  no result for {o}: {why}")
