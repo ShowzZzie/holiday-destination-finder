@@ -489,6 +489,10 @@ export interface MonthOption {
   calendar_price: number;
   outbound: MonthFare | null;
   quicker: (MonthFare & { total: number }) | null;
+  /** The cheaper but much slower flight, when a near-equal quicker one is the main option. */
+  slower: (MonthFare & { total: number }) | null;
+  /** Google's Cheapest tab from the home airport on the same dates. */
+  home_link: string | null;
   url: string | null;
 }
 

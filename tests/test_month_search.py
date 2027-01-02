@@ -82,6 +82,18 @@ def test_quicker_fare_offered_when_cheapest_is_very_slow(serp):
     assert o["quicker"]["total"] == 3984 + 400
 
 
+def test_near_tie_makes_the_quicker_flight_the_main_one(serp):
+    serp.prices = {("WRO", "NRT"): lambda d, n: 3267, ("PRG", "NRT"): lambda d, n: 2344}
+    serp.exact = {"PRG": [(2344, 1360), (2363, 900)], "WRO": [(3267, 1880), (3434, 1180)]}
+    r = run(["PRG"])
+    prg = r["options"][0]
+    assert (prg["total"], prg["outbound"]["duration_min"], prg["savings_vs_home"]) == (2543, 900, 724)
+    assert prg["slower"]["total"] == 2524 and prg["quicker"] is None
+    # 5% dearer is a real choice, so home keeps its cheapest fare on top
+    assert r["home_option"]["total"] == 3267 and r["home_option"]["quicker"]["total"] == 3434
+    assert prg["home_link"].startswith("https://www.google.com/travel/flights/search?tfs=")
+
+
 def test_all_lengths_priced_for_home_and_best_two_hubs(serp):
     serp.prices = {(o, "NRT"): (lambda p: lambda d, n: p - n)(p)
                    for o, p in {"WRO": 4000, "PRG": 3000, "BER": 3100, "VIE": 3200}.items()}

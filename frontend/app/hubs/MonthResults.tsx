@@ -61,10 +61,21 @@ function Row({ opt, cur, home, onPick }: { opt: MonthOption; cur: string; home: 
           Quicker on the same dates: {money(opt.quicker.total, cur)} in total, {opt.quicker.route}, {hours(opt.quicker.duration_min)}.
         </div>
       )}
+      {opt.slower && (
+        <div className="mt-1 text-sm text-gray-600 dark:text-gray-400">
+          {money(opt.total - opt.slower.total, cur)} cheaper but slower on the same dates: {money(opt.slower.total, cur)} in total,{' '}
+          {opt.slower.route}, {hours(opt.slower.duration_min)}.
+        </div>
+      )}
       <div className="mt-2 flex flex-wrap gap-4 text-sm">
         {opt.url && (
           <a href={opt.url} target="_blank" rel="noopener noreferrer" className="text-indigo-600 dark:text-indigo-400 hover:underline">
             Open in Google Flights
+          </a>
+        )}
+        {opt.home_link && !opt.is_home && (
+          <a href={opt.home_link} target="_blank" rel="noopener noreferrer" className="text-indigo-600 dark:text-indigo-400 hover:underline">
+            Check {home} on these dates
           </a>
         )}
         <button
@@ -143,12 +154,27 @@ export default function MonthResults({ result, onPick }: { result: MonthResult; 
   if (!result.options.length) headline = 'No return tickets found for this month.';
   else if (!home) headline = `No price found from ${result.home}, so savings can't be compared.`;
   else if (best && (best.savings_vs_home ?? 0) > 0)
-    headline = `Cheapest: ${best.origin_city} (${best.origin}), ${day(best.depart)} to ${day(best.return_date)}, ${money(best.total, cur)} in total. That's ${money(best.savings_vs_home!, cur)} less than the best dates from ${result.home}.`;
+    headline = `${best.slower ? 'Best deal' : 'Cheapest'}: ${best.origin_city} (${best.origin}), ${day(best.depart)} to ${day(best.return_date)}, ${money(best.total, cur)} in total. That's ${money(best.savings_vs_home!, cur)} less than the best dates from ${result.home}.`;
   else headline = `Cheapest: ${result.home}, ${day(home.depart)} to ${day(home.return_date)}, ${money(home.total, cur)}. No checked airport beats it.`;
 
   return (
     <section className="mt-6">
-      <p className="text-lg text-gray-900 dark:text-white mb-3">{headline}</p>
+      <p className="text-lg text-gray-900 dark:text-white mb-1">{headline}</p>
+      {best && home && (
+        <p className="text-sm text-gray-600 dark:text-gray-400 mb-3">
+          Savings compare ordinary return tickets. Google&apos;s Cheapest tab may list a lower fare from {result.home} made of separate
+          tickets, which would shrink the saving.
+          {best.home_link && (
+            <>
+              {' '}
+              <a href={best.home_link} target="_blank" rel="noopener noreferrer" className="text-indigo-600 dark:text-indigo-400 hover:underline">
+                Check {result.home} for {day(best.depart)} to {day(best.return_date)}
+              </a>
+              .
+            </>
+          )}
+        </p>
+      )}
       <div className="flex flex-col gap-2">
         {result.options.map((o) => (
           <Row key={`${o.origin}-${o.depart}-${o.return_date}`} opt={o} cur={cur} home={result.home} onPick={onPick} />

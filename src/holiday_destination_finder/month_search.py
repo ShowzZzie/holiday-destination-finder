@@ -30,7 +30,9 @@ from pathlib import Path
 
 import requests
 
-from .alt_origin import CURRENCY, GROUND, HUBS
+from fli.models import Airport, FlightSearchFilters, FlightSegment, PassengerInfo, SeatType, SortBy, TripType
+
+from .alt_origin import CURRENCY, GROUND, HUBS, _cheapest_tab_url
 
 try:
     from dotenv import load_dotenv
@@ -48,6 +50,7 @@ MAX_LENGTHS = 5  # trip lengths priced per search; wider ranges are sampled
 DEEP_HUBS = 2  # hubs (besides home) that get every trip length
 EXACT_HUB_CHECKS = 4  # exact-date searches for hub options (home gets one more)
 MAX_TRIP_DAYS = 60
+NEAR_TIE = 0.02  # a much quicker flight this little dearer is shown as the main one
 
 
 class SerpApiError(Exception):
@@ -170,6 +173,24 @@ def _exact_fares(s: _Session, origin: str, dest: str, depart: date, back: date) 
         "outbound_date": depart.isoformat(), "return_date": back.isoformat(),
         "sort_by": "2", "deep_search": "true",
     }, keep)
+
+
+def cheapest_tab_link(origin: str, dest: str, depart: date, back: date) -> str | None:
+    """Google Flights link to the "Cheapest" tab, where separate-ticket fares show up."""
+    try:
+        a, b = Airport[origin], Airport[dest]
+    except KeyError:
+        return None
+    return _cheapest_tab_url(FlightSearchFilters(
+        trip_type=TripType.ROUND_TRIP,
+        passenger_info=PassengerInfo(adults=1),
+        flight_segments=[
+            FlightSegment(departure_airport=[[x, 0]], arrival_airport=[[y, 0]], travel_date=d.isoformat())
+            for x, y, d in ((a, b, depart), (b, a, back))
+        ],
+        seat_type=SeatType.ECONOMY,
+        sort_by=SortBy.CHEAPEST,
+    ))
 
 
 # ------------------------------------------------------------------ dates
@@ -330,7 +351,9 @@ def search_month(
             "calendar_price": round(total - t, 2),
             "outbound": None,
             "quicker": None,
+            "slower": None,
             "url": None,
+            "home_link": cheapest_tab_link(home, destination, d, d + timedelta(days=n)),
         }
 
     # 4. Exact-date check of the best few: home's best, plus at most two dates per hub.
@@ -345,13 +368,20 @@ def search_month(
         if not exact or not exact["fares"]:
             return o
         fares = exact["fares"]
-        cheapest = fares[0]
-        o.update(checked=True, outbound=cheapest, url=exact["url"], ticket_price=cheapest["price"],
-                 total=round(cheapest["price"] + o["transfer_price"], 2))
+        main = cheapest = fares[0]
+
+        def with_total(fare: dict) -> dict:
+            return {**fare, "total": round(fare["price"] + o["transfer_price"], 2)}
+
         fastest = min(f["duration_min"] for f in fares)
         sane = next(f for f in fares if f["duration_min"] <= fastest * 1.5)  # fares are cheapest first
         if sane is not cheapest and sane["duration_min"] <= cheapest["duration_min"] * 0.8:
-            o["quicker"] = {**sane, "total": round(sane["price"] + o["transfer_price"], 2)}
+            if sane["price"] <= cheapest["price"] * (1 + NEAR_TIE):
+                main, o["slower"] = sane, with_total(cheapest)
+            else:
+                o["quicker"] = with_total(sane)
+        o.update(checked=True, outbound=main, url=exact["url"], ticket_price=main["price"],
+                 total=with_total(main)["total"])
         return o
 
     with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as ex:
