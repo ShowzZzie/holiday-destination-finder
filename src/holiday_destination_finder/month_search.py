@@ -366,6 +366,13 @@ def search_month(
             o["savings_vs_home"] = round(home_opt["total"] - o["total"], 2)
     options.sort(key=lambda o: (o["total"], o["days"]))
 
+    # Ask again rather than subtract: repeats SerpApi has cached aren't charged.
+    if s.used:
+        try:
+            left = searches_left()
+        except SerpApiError:
+            left = None
+
     # Cheapest total for each departure day, whatever the airport.
     by_day: dict[date, tuple[float, int, str]] = {}
     for o in [home] + ranked:
@@ -393,7 +400,7 @@ def search_month(
         "failed_searches": s.failed,
         "requests_used": s.used,
         "requests_cached": s.cached,
-        "requests_left": None if left is None else max(left - s.used, 0),
+        "requests_left": left,
         "elapsed_s": round(time.time() - started, 1),
     }
 
