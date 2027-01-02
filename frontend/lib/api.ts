@@ -415,7 +415,7 @@ export interface AltOriginResult {
   depart: string;
   return_date: string | null;
   currency: string;
-  max_flight_hours: number | null;
+  max_hours: number | null;
   home_option: AltOriginOption | null;
   options: AltOriginOption[];
   hubs_searched: string[];

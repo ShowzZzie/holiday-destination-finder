@@ -311,7 +311,7 @@ def search_alt_origins(
     depart: date,
     return_date: date | None = None,
     hubs: list[str] | None = None,
-    max_flight_hours: float | None = None,
+    max_hours: float | None = None,
 ) -> dict:
     """Compare flying from `home` against flying from each hub.
 
@@ -354,59 +354,86 @@ def search_alt_origins(
         for key, res in zip(jobs, ex.map(lambda j: fetch(*j), jobs)):
             _cache[key] = res
 
-    def pick(flights: list):
-        """Cheapest long-haul fare within the journey-time limit, if any."""
-        if max_flight_hours is not None:
-            flights = [f for f in flights if f.duration <= max_flight_hours * 60]
-        # cheapest first; on equal price, the shorter flight
-        return min(flights, key=lambda f: (f.price, f.duration), default=None)
-
+    limit = max_hours  # door-to-door, per direction, for every option alike
     reasons: dict[str, str] = {}
+    _CANDIDATES = 6  # long-haul fares tried per origin/direction
+
+    def _ranked(flights: list) -> list:
+        # cheapest first; on equal price, the shorter flight
+        return sorted(flights, key=lambda f: (f.price, f.duration))[:_CANDIDATES]
+
+    def best_out(origin: str, is_home: bool):
+        """(positioning leg or None, long-haul leg, hours) for the cheapest outbound within the limit."""
+        flights = cache(origin, destination, depart)
+        if not flights:
+            return None, f"no flight to {destination}"
+        no_position = False
+        for f in _ranked(flights):
+            lh = _flight_leg(f)
+            pos = None
+            if not is_home:
+                pos = _best_positioning_out(home, origin, datetime.fromisoformat(lh.depart), cache)
+                if pos is None:
+                    no_position = True
+                    continue
+            h = _outbound_hours(pos, lh)
+            if limit is None or h <= limit:
+                return (pos, lh, h), None
+        if no_position and limit is None:
+            return None, f"no way found to get from {home} to {origin} in time"
+        return None, f"nothing to {destination} within {limit:g}h door to door"
+
+    def best_back(origin: str, is_home: bool):
+        flights = cache(destination, origin, return_date)
+        if not flights:
+            return None, f"no flight back from {destination}"
+        no_position = False
+        for f in _ranked(flights):
+            lh = _flight_leg(f)
+            pos = None
+            if not is_home:
+                pos = _best_positioning_back(home, origin, datetime.fromisoformat(lh.arrive), cache)
+                if pos is None:
+                    no_position = True
+                    continue
+            h = _inbound_hours(lh, pos)
+            if limit is None or h <= limit:
+                return (pos, lh, h), None
+        if no_position and limit is None:
+            return None, f"no way found to get home from {origin}"
+        return None, f"nothing back from {destination} within {limit:g}h door to door"
 
     # 2. Positioning searches for each hub (needs long-haul times first).
     def build(origin: str) -> Option | None:
-        out = pick(cache(origin, destination, depart))
-        if out is None:
-            reasons[origin] = (f"no flight to {destination}"
-                               + (f" within {max_flight_hours:g}h" if max_flight_hours else ""))
-            return None
-        lh_out = _flight_leg(out)
+        is_home = origin == home
         legs: list[Leg] = []
         warnings: list[str] = []
-        is_home = origin == home
 
-        pos_out = None
-        if not is_home:
-            pos_out = _best_positioning_out(home, origin, datetime.fromisoformat(lh_out.depart), cache)
-            if pos_out is None:
-                reasons[origin] = f"no way found to get from {home} to {origin} in time"
-                return None
+        picked, why = best_out(origin, is_home)
+        if picked is None:
+            reasons[origin] = why
+            return None
+        pos_out, lh_out, hours = picked
+        if pos_out:
             legs.append(pos_out)
             if pos_out.kind == "flight" and \
                     datetime.fromisoformat(pos_out.arrive).date() < datetime.fromisoformat(lh_out.depart).date():
                 warnings.append(f"Overnight in {HUBS.get(origin, origin)} before the flight")
         legs.append(lh_out)
-        hours = _outbound_hours(pos_out, lh_out)
 
         if return_date:
-            back = pick(cache(destination, origin, return_date))
-            if back is None:
-                reasons[origin] = (f"no flight back from {destination}"
-                                   + (f" within {max_flight_hours:g}h" if max_flight_hours else ""))
+            picked, why = best_back(origin, is_home)
+            if picked is None:
+                reasons[origin] = why
                 return None
-            lh_back = _flight_leg(back)
+            pos_back, lh_back, h_back = picked
             legs.append(lh_back)
-            pos_back = None
-            if not is_home:
-                pos_back = _best_positioning_back(home, origin, datetime.fromisoformat(lh_back.arrive), cache)
-                if pos_back is None:
-                    reasons[origin] = f"no way found to get home from {origin}"
-                    return None
+            if pos_back:
                 legs.append(pos_back)
                 if pos_back.kind == "flight" and \
                         datetime.fromisoformat(pos_back.depart).date() > datetime.fromisoformat(lh_back.arrive).date():
                     warnings.append(f"Overnight in {HUBS.get(origin, origin)} on the way back")
-            hours += _inbound_hours(lh_back, pos_back)
+            hours += h_back
 
         if not is_home:
             warnings.append("Separate tickets: a delay on one leg is not covered by the other")
@@ -441,7 +468,7 @@ def search_alt_origins(
         "depart": depart.isoformat(),
         "return_date": return_date.isoformat() if return_date else None,
         "currency": CURRENCY,
-        "max_flight_hours": max_flight_hours,
+        "max_hours": max_hours,
         "home_option": asdict(home_opt) if home_opt else None,
         "options": [asdict(o) for o in options],
         "hubs_searched": hub_list,
@@ -465,10 +492,10 @@ if __name__ == "__main__":
     p.add_argument("destination")
     p.add_argument("depart", type=date.fromisoformat)
     p.add_argument("return_date", nargs="?", type=date.fromisoformat)
-    p.add_argument("--max-hours", type=float, help="Max duration of each long-haul flight, hours")
+    p.add_argument("--max-hours", type=float, help="Max door-to-door hours per direction (applies to every option)")
     p.add_argument("--json", action="store_true")
     a = p.parse_args()
-    r = search_alt_origins(a.home, a.destination, a.depart, a.return_date, max_flight_hours=a.max_hours)
+    r = search_alt_origins(a.home, a.destination, a.depart, a.return_date, max_hours=a.max_hours)
     if a.json:
         print(json.dumps(r, indent=2))
     else:

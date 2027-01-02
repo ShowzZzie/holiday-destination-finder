@@ -87,7 +87,14 @@ function OptionCard({ opt, currency, rank }: { opt: AltOriginOption; currency: s
             {saves > 0 ? `saves ${fmtMoney(saves, currency)}` : `costs ${fmtMoney(-saves, currency)} more`}
           </span>
         )}
-        <span className="text-sm text-gray-500 dark:text-gray-400">
+        <span
+          className={`text-sm ${
+            !opt.is_home && (opt.extra_hours_vs_home ?? 0) >= 8
+              ? 'text-amber-700 dark:text-amber-400 font-medium'
+              : 'text-gray-500 dark:text-gray-400'
+          }`}
+        >
+          {!opt.is_home && (opt.extra_hours_vs_home ?? 0) >= 8 ? '⚠ ' : ''}
           {fmtHours(opt.door_to_door_hours)} door to door
           {opt.extra_hours_vs_home !== null && !opt.is_home && (
             <> ({opt.extra_hours_vs_home >= 0 ? '+' : ''}{fmtHours(opt.extra_hours_vs_home)} vs home)</>
@@ -119,7 +126,8 @@ export default function HubsPage() {
   const [departure, setDeparture] = useState('');
   const [returnDate, setReturnDate] = useState('');
   const [hubs, setHubs] = useState<string[]>(DEFAULT_HUBS);
-  const [maxHours, setMaxHours] = useState('24');
+  const [maxHours, setMaxHours] = useState('');
+  const [showMore, setShowMore] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<AltOriginResult | null>(null);
@@ -193,20 +201,7 @@ export default function HubsPage() {
             <input type="date" className={input} value={returnDate} min={departure || undefined} onChange={(e) => setReturnDate(e.target.value)} />
           </label>
 
-          <label className="text-sm text-gray-700 dark:text-gray-300 col-span-2 md:col-span-1">
-            Max flight time (hours)
-            <input
-              type="number"
-              min={1}
-              max={72}
-              className={input}
-              value={maxHours}
-              placeholder="no limit"
-              onChange={(e) => setMaxHours(e.target.value)}
-            />
-          </label>
-
-          <div className="col-span-2 md:col-span-3">
+          <div className="col-span-2 md:col-span-4">
             <div className="text-sm text-gray-700 dark:text-gray-300 mb-1.5">Hubs to check</div>
             <div className="flex flex-wrap gap-1.5">
               {DEFAULT_HUBS.map((h) => (
@@ -224,6 +219,30 @@ export default function HubsPage() {
                 </button>
               ))}
             </div>
+          </div>
+
+          <div className="col-span-2 md:col-span-4">
+            <button
+              type="button"
+              onClick={() => setShowMore((v) => !v)}
+              className="text-sm text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+            >
+              {showMore ? 'Hide more options' : 'More options'}
+            </button>
+            {showMore && (
+              <label className="mt-2 block text-sm text-gray-700 dark:text-gray-300 max-w-xs">
+                Max journey time, door to door, each way (hours)
+                <input
+                  type="number"
+                  min={1}
+                  max={96}
+                  className={input}
+                  value={maxHours}
+                  placeholder="no limit"
+                  onChange={(e) => setMaxHours(e.target.value)}
+                />
+              </label>
+            )}
           </div>
 
           <div className="col-span-2 md:col-span-4 flex items-center gap-3">
@@ -271,7 +290,7 @@ export default function HubsPage() {
 
             <p className="mt-4 text-xs text-gray-500 dark:text-gray-400">
               {result.searches} searches in {result.elapsed_s}s.
-              {result.max_flight_hours ? ` Long-haul flights capped at ${result.max_flight_hours}h.` : ''} Prices are Google Flights cheapest fares, return trips
+              {result.max_hours ? ` Journeys capped at ${result.max_hours}h door to door each way.` : ''} Prices are Google Flights cheapest fares, return trips
               priced as two one-ways.
               {result.missing_origins.length > 0 && (
                 <> No result for {result.missing_origins.map((o) => `${o} (${result.missing_reasons?.[o] ?? 'no result'})`).join(', ')}.</>
