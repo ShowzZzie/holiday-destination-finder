@@ -183,7 +183,7 @@ class SearchFailed(Exception):
     """Google Flights did not answer (blocked, rate-limited or changed)."""
 
 
-def _search_one_way(origin: str, destination: str, day: date, top_n: int = 10, retries: int = 3):
+def _search_one_way(origin: str, destination: str, day: date, top_n: int = 10, retries: int = 1):
     """Cheapest one-way flights as a list of fli FlightResult.
 
     Returns [] when Google answered with no flights; raises SearchFailed when
