@@ -209,9 +209,10 @@ def _search_one_way(origin: str, destination: str, day: date, top_n: int = 10, r
         _pace()
         try:
             res = _fetch_cheapest_tab(filters)
-            if not res:  # fall back to fli's standard (Best tab) search
-                logger.warning(f"[alt_origin] Cheapest tab empty for {origin}->{destination} {day}; using Best tab")
-                res = SearchFlights().search(filters, top_n=top_n, currency=CURRENCY) or []
+            if res is None:
+                # No usable page after retries. No Best-tab fallback: it misses
+                # the cheaper fares and retries bot checks silently.
+                raise RuntimeError("Cheapest tab returned no usable page")
             res = [r for r in res if r.price is not None]
             if res:
                 _cache_put(origin, destination, day, res)
@@ -266,15 +267,21 @@ def _fetch_cheapest_tab(filters: FlightSearchFilters) -> list | None:
     if _bot_check.is_set():
         raise BotCheck("Google asked for a bot check earlier in this search")
     sf = SearchFlights()
-    response = sf.client.get(url, impersonate="chrome", allow_redirects=True)
-    response.raise_for_status()
-    inner = extract_payload(response.text)
-    if inner is None:
+    inner = None
+    for attempt in range(3):  # Google occasionally serves a blank page; retry those
+        if attempt:
+            time.sleep(2 * attempt)
+        response = sf.client.get(url, impersonate="chrome", allow_redirects=True)
+        response.raise_for_status()
+        inner = extract_payload(response.text)
+        if inner is not None:
+            break
         if _blocked_page_reason(response) == _VERIFICATION:
             # Stop instead of pushing on: more requests make the block worse.
             _bot_check.set()
             logger.warning("[alt_origin] Google served a 'Verifying...' bot check; stopping this search")
             raise BotCheck("Google asked for a bot check")
+    if inner is None:
         return None
     try:
         rows = [item for i in (2, 3) if isinstance(inner[i], list) for item in inner[i][0]]
