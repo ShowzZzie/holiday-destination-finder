@@ -1,6 +1,8 @@
 'use client';
 
 import { useState, useEffect } from 'react';
+import Link from 'next/link';
+import { usePathname } from 'next/navigation';
 import { useTheme } from '@/app/contexts/ThemeContext';
 import { useLanguage } from '@/app/contexts/LanguageContext';
 import { useCurrency, CURRENCIES, CURRENCY_INFO } from '@/app/contexts/CurrencyContext';
@@ -10,6 +12,7 @@ export default function Header() {
   const { language, setLanguage, t } = useLanguage();
   const { currency, setCurrency } = useCurrency();
   const [mounted, setMounted] = useState(false);
+  const pathname = usePathname();
 
   // Prevent hydration mismatch
   useEffect(() => {
@@ -34,9 +37,30 @@ export default function Header() {
       <div className="container mx-auto px-3 sm:px-4 py-2.5 sm:py-3 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 sm:gap-4 min-w-0">
           <span className="text-xl sm:text-2xl flex-shrink-0">✈️</span>
-          <h1 className="text-sm sm:text-xl font-bold text-gray-900 dark:text-white truncate">
+          <h1 className="text-sm sm:text-xl font-bold text-gray-900 dark:text-white truncate hidden md:block">
             {t('title')}
           </h1>
+          <nav className="flex items-center gap-1 text-xs sm:text-sm font-medium">
+            {[
+              { href: '/', label: 'Destinations' },
+              { href: '/hubs', label: 'Cheapest departure' },
+            ].map((tab) => {
+              const active = tab.href === '/' ? pathname === '/' : pathname?.startsWith(tab.href);
+              return (
+                <Link
+                  key={tab.href}
+                  href={tab.href}
+                  className={`px-2 sm:px-3 py-1.5 rounded-md transition-colors ${
+                    active
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800'
+                  }`}
+                >
+                  {tab.label}
+                </Link>
+              );
+            })}
+          </nav>
         </div>
 
         <div className="flex items-center gap-2 sm:gap-4 flex-shrink-0">

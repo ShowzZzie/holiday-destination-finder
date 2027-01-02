@@ -379,3 +379,84 @@ export function getShareableJobUrl(jobId: string): string {
   }
   return `${window.location.origin}/?jobId=${jobId}`;
 }
+
+// ---------------------------------------------------------------- alt-origin
+
+export interface AltOriginLeg {
+  kind: 'flight' | 'bus' | 'train';
+  origin: string;
+  destination: string;
+  price: number;
+  depart: string | null;
+  arrive: string | null;
+  airlines: string[];
+  stops: number;
+  duration_min: number | null;
+  route: string;
+  booking_url: string | null;
+  estimate: boolean;
+  self_transfer: boolean;
+}
+
+export interface AltOriginOption {
+  origin: string;
+  origin_city: string;
+  is_home: boolean;
+  total: number;
+  savings_vs_home: number | null;
+  extra_hours_vs_home: number | null;
+  door_to_door_hours: number;
+  legs: AltOriginLeg[];
+  warnings: string[];
+  faster: AltOriginOption | null;
+  ordinary_tickets: boolean;
+  self_transfer_deal: AltOriginOption | null;
+  google_url: string | null;
+}
+
+export interface AltOriginResult {
+  home: string;
+  destination: string;
+  depart: string;
+  return_date: string | null;
+  currency: string;
+  max_hours: number | null;
+  home_option: AltOriginOption | null;
+  options: AltOriginOption[];
+  hubs_searched: string[];
+  searches: number;
+  bot_check: boolean;
+  failed_searches: string[];
+  missing_origins: string[];
+  missing_reasons: Record<string, string>;
+  elapsed_s: number;
+}
+
+export async function searchAltOrigins(params: {
+  home: string;
+  destination: string;
+  departure: string;
+  returnDate?: string;
+  hubs?: string[];
+  maxHours?: number;
+}, signal?: AbortSignal): Promise<AltOriginResult> {
+  const qs = new URLSearchParams({
+    home: params.home,
+    destination: params.destination,
+    departure: params.departure,
+  });
+  if (params.returnDate) qs.set('return', params.returnDate);
+  if (params.hubs && params.hubs.length) qs.set('hubs', params.hubs.join(','));
+  if (params.maxHours) qs.set('max_hours', String(params.maxHours));
+
+  const response = await fetch(`${API_BASE_URL}/alt-origin?${qs.toString()}`, {
+    headers: getAuthHeaders(),
+    signal,
+  });
+  if (!response.ok) {
+    let detail = await response.text();
+    try { detail = JSON.parse(detail).detail ?? detail; } catch { /* plain text */ }
+    throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+  }
+  return response.json();
+}

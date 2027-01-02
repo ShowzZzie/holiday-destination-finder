@@ -1097,3 +1097,40 @@ def google_flights_url(
         "resolved_airport": resolved_airport,
         "debug": debug_info
     }
+
+
+@app.get("/alt-origin", dependencies=[Depends(search_endpoint)])
+def alt_origin(
+    home: str = Query("WRO", description="Home airport IATA code"),
+    destination: str = Query(..., description="Destination airport IATA code (e.g., BKK)"),
+    departure: date = Query(..., description="Outbound date (YYYY-MM-DD)"),
+    return_date: Optional[date] = Query(None, alias="return", description="Return date (YYYY-MM-DD), omit for one-way"),
+    hubs: Optional[str] = Query(None, description="Comma-separated hub IATA codes; defaults to the built-in hub list"),
+    max_hours: Optional[float] = Query(None, gt=0, le=96, description="Max door-to-door hours per direction, applied to every option including home"),
+):
+    """
+    Compare flying from the home airport against big European hubs, including
+    the cost of getting to the hub. Synchronous: takes roughly 20-60 seconds.
+    """
+    from .alt_origin import search_alt_origins
+
+    home = home.strip().upper()
+    destination = destination.strip().upper()
+    for code in (home, destination):
+        if not _IATA_PATTERN.match(code):
+            raise HTTPException(status_code=422, detail="Airport codes must be 3-letter IATA codes")
+    if departure < date.today():
+        raise HTTPException(status_code=422, detail="Departure date is in the past")
+    if return_date and return_date <= departure:
+        raise HTTPException(status_code=422, detail="Return date must be after departure date")
+
+    hub_list = None
+    if hubs:
+        hub_list = [h.strip().upper() for h in hubs.split(",") if h.strip()]
+        if not hub_list or not all(_IATA_PATTERN.match(h) for h in hub_list):
+            raise HTTPException(status_code=422, detail="Hubs must be comma-separated IATA codes")
+
+    try:
+        return search_alt_origins(home, destination, departure, return_date, hub_list, max_hours=max_hours)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
