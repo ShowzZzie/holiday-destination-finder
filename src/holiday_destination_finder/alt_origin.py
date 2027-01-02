@@ -165,6 +165,9 @@ class Option:
     door_to_door_hours: float
     legs: list[Leg]
     warnings: list[str] = field(default_factory=list)
+    # A quicker itinerary from the same airport when the cheapest one is
+    # much slower than the fastest way to the destination.
+    faster: "Option | None" = None
 
 
 # ---------------------------------------------------------------- flights
@@ -207,6 +210,7 @@ def _search_one_way(origin: str, destination: str, day: date, top_n: int = 10, r
         try:
             res = _fetch_cheapest_tab(filters)
             if not res:  # fall back to fli's standard (Best tab) search
+                logger.warning(f"[alt_origin] Cheapest tab empty for {origin}->{destination} {day}; using Best tab")
                 res = SearchFlights().search(filters, top_n=top_n, currency=CURRENCY) or []
             res = [r for r in res if r.price is not None]
             if res:
@@ -422,77 +426,60 @@ def search_alt_origins(
 
     limit = max_hours  # door-to-door, per direction, for every option alike
     reasons: dict[str, str] = {}
-    _CANDIDATES = 6  # long-haul fares tried per origin/direction
+    _CANDIDATES = 10  # long-haul fares tried per origin/direction
+    # "Reasonable" journey length: within this factor of the fastest
+    # door-to-door time found for the route (per direction).
+    _REASONABLE_FACTOR = 1.5
 
     def _ranked(flights: list) -> list:
+        if limit is not None:  # a flight alone longer than the limit can't pass
+            flights = [f for f in flights if f.duration / 60 <= limit]
         # cheapest first; on equal price, the shorter flight
         return sorted(flights, key=lambda f: (f.price, f.duration))[:_CANDIDATES]
 
-    def best_out(origin: str, is_home: bool):
-        """(positioning leg or None, long-haul leg, hours) for the cheapest outbound within the limit."""
-        flights = cache(origin, destination, depart)
+    def candidates(origin: str, outbound: bool):
+        """[(positioning leg or None, long-haul leg, hours)] within the limit, cheapest first."""
+        is_home = origin == home
+        flights = cache(origin, destination, depart) if outbound else cache(destination, origin, return_date)
         if not flights:
-            return None, f"no flight to {destination}"
-        no_position = False
+            return [], (f"no flight to {destination}" if outbound else f"no flight back from {destination}")
+        found, no_position = [], False
         for f in _ranked(flights):
             lh = _flight_leg(f)
             pos = None
             if not is_home:
-                pos = _best_positioning_out(home, origin, datetime.fromisoformat(lh.depart), cache)
+                pos = (_best_positioning_out(home, origin, datetime.fromisoformat(lh.depart), cache) if outbound
+                       else _best_positioning_back(home, origin, datetime.fromisoformat(lh.arrive), cache))
                 if pos is None:
                     no_position = True
                     continue
-            h = _outbound_hours(pos, lh)
+            h = _outbound_hours(pos, lh) if outbound else _inbound_hours(lh, pos)
             if limit is None or h <= limit:
-                return (pos, lh, h), None
-        if no_position and limit is None:
-            return None, f"no way found to get from {home} to {origin} in time"
-        return None, f"nothing to {destination} within {limit:g}h door to door"
+                found.append((pos, lh, h))
+        if found:
+            return sorted(found, key=lambda c: (c[0].price if c[0] else 0) + c[1].price), None
+        if no_position:
+            return [], (f"no way found to get from {home} to {origin} in time" if outbound
+                        else f"no way found to get home from {origin}")
+        where = f"to {destination}" if outbound else f"back from {destination}"
+        return [], f"nothing {where} within {limit:g}h door to door"
 
-    def best_back(origin: str, is_home: bool):
-        flights = cache(destination, origin, return_date)
-        if not flights:
-            return None, f"no flight back from {destination}"
-        no_position = False
-        for f in _ranked(flights):
-            lh = _flight_leg(f)
-            pos = None
-            if not is_home:
-                pos = _best_positioning_back(home, origin, datetime.fromisoformat(lh.arrive), cache)
-                if pos is None:
-                    no_position = True
-                    continue
-            h = _inbound_hours(lh, pos)
-            if limit is None or h <= limit:
-                return (pos, lh, h), None
-        if no_position and limit is None:
-            return None, f"no way found to get home from {origin}"
-        return None, f"nothing back from {destination} within {limit:g}h door to door"
+    def _cost(c) -> float:
+        return (c[0].price if c[0] else 0) + c[1].price
 
-    # 2. Positioning searches for each hub (needs long-haul times first).
-    def build(origin: str) -> Option | None:
+    def assemble(origin: str, out_c, back_c) -> Option:
         is_home = origin == home
         legs: list[Leg] = []
         warnings: list[str] = []
-
-        picked, why = best_out(origin, is_home)
-        if picked is None:
-            reasons[origin] = why
-            return None
-        pos_out, lh_out, hours = picked
+        pos_out, lh_out, hours = out_c
         if pos_out:
             legs.append(pos_out)
             if pos_out.kind == "flight" and \
                     datetime.fromisoformat(pos_out.arrive).date() < datetime.fromisoformat(lh_out.depart).date():
                 warnings.append(f"Overnight in {HUBS.get(origin, origin)} before the flight")
         legs.append(lh_out)
-
-        if return_date:
-            picked, why = best_back(origin, is_home)
-            if picked is None:
-                reasons[origin] = why
-                return None
-            pos_back, lh_back, h_back = picked
+        if back_c:
+            pos_back, lh_back, h_back = back_c
             legs.append(lh_back)
             if pos_back:
                 legs.append(pos_back)
@@ -500,7 +487,6 @@ def search_alt_origins(
                         datetime.fromisoformat(pos_back.depart).date() > datetime.fromisoformat(lh_back.arrive).date():
                     warnings.append(f"Overnight in {HUBS.get(origin, origin)} on the way back")
             hours += h_back
-
         if not is_home:
             warnings.append("Separate tickets: a delay on one leg is not covered by the other")
         for l in legs:
@@ -508,7 +494,6 @@ def search_alt_origins(
                 warnings.append(f"{l.route} looks like a self-transfer (separate tickets, re-check bags)")
         if any(l.estimate for l in legs):
             warnings.append("Bus/train price is an estimate")
-
         return Option(
             origin=origin,
             origin_city=HUBS.get(origin, origin),
@@ -521,14 +506,50 @@ def search_alt_origins(
             warnings=warnings,
         )
 
+    # 2. Positioning + candidate itineraries per origin (needs long-haul times first).
+    def gather(origin: str):
+        out, why = candidates(origin, True)
+        if not out:
+            reasons[origin] = why
+            return origin, None, None
+        back = None
+        if return_date:
+            back, why = candidates(origin, False)
+            if not back:
+                reasons[origin] = why
+                return origin, None, None
+        return origin, out, back
+
     with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as ex:
-        options = [o for o in ex.map(build, origins) if o is not None]
+        gathered = [g for g in ex.map(gather, origins) if g[1]]
+
+    fastest_out = min((c[2] for _, out, _ in gathered for c in out), default=None)
+    fastest_back = min((c[2] for _, _, back in gathered if back for c in back), default=None)
+
+    def quickest_reasonable(cands, fastest):
+        ok = [c for c in cands if fastest is not None and c[2] <= fastest * _REASONABLE_FACTOR]
+        return min(ok, key=_cost) if ok else min(cands, key=lambda c: (c[2], _cost(c)))
+
+    options: list[Option] = []
+    for origin, out, back in gathered:
+        cheap = assemble(origin, out[0], back[0] if back else None)
+        quick_out = quickest_reasonable(out, fastest_out)
+        quick_back = quickest_reasonable(back, fastest_back) if back else None
+        if quick_out is not out[0] or (back and quick_back is not back[0]):
+            quick = assemble(origin, quick_out, quick_back)
+            # only worth showing when it saves real time
+            if quick.door_to_door_hours <= cheap.door_to_door_hours * 0.8:
+                cheap.faster = quick
+        options.append(cheap)
 
     home_opt = next((o for o in options if o.is_home), None)
     if home_opt:
         for o in options:
             o.savings_vs_home = round(home_opt.total - o.total, 2)
             o.extra_hours_vs_home = round(o.door_to_door_hours - home_opt.door_to_door_hours, 1)
+            if o.faster:
+                o.faster.savings_vs_home = round(home_opt.total - o.faster.total, 2)
+                o.faster.extra_hours_vs_home = round(o.faster.door_to_door_hours - home_opt.door_to_door_hours, 1)
     options.sort(key=lambda o: o.total)
 
     return {
@@ -579,6 +600,10 @@ if __name__ == "__main__":
             print(f"  {o['origin']:4} {o['total']:7.0f} {r['currency']}  save {s:>6}  {x:>7}  {route}")
             for w in o["warnings"]:
                 print(f"         ! {w}")
+            if o.get("faster"):
+                q = o["faster"]
+                print(f"         faster: {q['total']:.0f} {r['currency']} in {q['door_to_door_hours']:.1f}h  "
+                      + " | ".join(f"{l['kind']} {l['route']} {l['price']:.0f}" for l in q["legs"]))
         if r["missing_origins"]:
             for o, why in r["missing_reasons"].items():
                 print(f"  no result for {o}: {why}")

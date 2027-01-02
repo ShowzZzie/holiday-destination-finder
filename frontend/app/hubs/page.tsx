@@ -114,6 +114,24 @@ function OptionCard({ opt, currency, rank }: { opt: AltOriginOption; currency: s
               ))}
             </ul>
           )}
+          {opt.faster && (
+            <div className="mt-3 pt-2 border-t border-gray-100 dark:border-gray-700">
+              <div className="text-sm font-medium text-gray-900 dark:text-white">
+                Quicker option: {fmtMoney(opt.faster.total, currency)} in {fmtHours(opt.faster.door_to_door_hours)}{' '}
+                <span className="font-normal text-gray-500 dark:text-gray-400">
+                  ({fmtMoney(opt.faster.total - opt.total, currency)} more, {fmtHours(opt.door_to_door_hours - opt.faster.door_to_door_hours)} shorter)
+                </span>
+              </div>
+              {opt.faster.legs.map((leg, i) => (
+                <LegRow key={i} leg={leg} currency={currency} />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+      {!open && opt.faster && (
+        <div className="px-4 pb-2 -mt-1 text-xs text-gray-500 dark:text-gray-400">
+          Quicker: {fmtMoney(opt.faster.total, currency)} in {fmtHours(opt.faster.door_to_door_hours)}
         </div>
       )}
     </div>

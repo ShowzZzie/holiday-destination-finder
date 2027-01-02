@@ -395,6 +395,7 @@ export interface AltOriginLeg {
   route: string;
   booking_url: string | null;
   estimate: boolean;
+  self_transfer: boolean;
 }
 
 export interface AltOriginOption {
@@ -407,6 +408,7 @@ export interface AltOriginOption {
   door_to_door_hours: number;
   legs: AltOriginLeg[];
   warnings: string[];
+  faster: AltOriginOption | null;
 }
 
 export interface AltOriginResult {
