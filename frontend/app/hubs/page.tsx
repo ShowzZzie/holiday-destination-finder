@@ -345,11 +345,21 @@ export default function HubsPage() {
                 Flying from {result.home} is the cheapest option for these dates.
               </p>
             ) : (
-              <p className="text-lg text-gray-900 dark:text-white mb-3">
-                {result.missing_reasons?.[result.home] === 'Google search failed'
-                  ? `The search from ${result.home} failed (Google didn't answer), so savings can't be compared. Try again in a few minutes.`
-                  : `No price found from ${result.home} (${result.missing_reasons?.[result.home] ?? 'no result'}), so savings can't be compared.`}
-              </p>
+              <div className="mb-3 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-900/20 p-3">
+                <p className="text-lg text-gray-900 dark:text-white">
+                  {result.missing_reasons?.[result.home]?.startsWith('Google')
+                    ? `No price from ${result.home}: ${result.missing_reasons[result.home]}. Without it, savings can't be worked out.`
+                    : `No price found from ${result.home} (${result.missing_reasons?.[result.home] ?? 'no result'}), so savings can't be compared.`}
+                </p>
+                <button
+                  type="button"
+                  onClick={(e) => run(e)}
+                  disabled={loading}
+                  className="mt-2 text-sm font-medium px-3 py-1.5 rounded bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
+                >
+                  Search again
+                </button>
+              </div>
             )}
 
             <div className="flex flex-col gap-2">
@@ -360,13 +370,14 @@ export default function HubsPage() {
 
             <p className="mt-4 text-xs text-gray-500 dark:text-gray-400">
               {result.searches} searches in {result.elapsed_s}s.
-              {result.max_hours ? ` Journeys capped at ${result.max_hours}h door to door each way.` : ''} Prices are Google Flights cheapest fares, return trips
-              priced as two one-ways.
+              {result.max_hours ? ` Journeys capped at ${result.max_hours}h door to door each way.` : ''} Prices are Google Flights cheapest fares; airports are
+              ranked on ordinary tickets, with separate-ticket fares shown apart. Google can leave fares out, so check the
+              link under each result before booking.
               {result.missing_origins.length > 0 && (
                 <> No result for {result.missing_origins.map((o) => `${o} (${result.missing_reasons?.[o] ?? 'no result'})`).join(', ')}.</>
               )}
               {result.failed_searches.length > 0 && (
-                <> {result.failed_searches.length} searches failed (Google rate limit); run again later to fill them in.</>
+                <> {result.failed_searches.length} searches failed or came back empty; run again later to fill them in.</>
               )}
             </p>
           </section>

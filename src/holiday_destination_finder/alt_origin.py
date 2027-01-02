@@ -231,7 +231,7 @@ def _search_one_way(origin: str, destination: str, day: date, top_n: int = 10, r
             # return it uncached so a later search asks again.
             if attempt >= 1:
                 return res
-            time.sleep(5)
+            time.sleep(float(os.environ.get("HDF_HOME_RETRY_S", "5")))
             continue
         except BotCheck:
             raise SearchFailed(f"{origin}->{destination} {day}: bot check")
@@ -516,6 +516,12 @@ def search_alt_origins(
     with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as ex:
         for key, res in zip(jobs, ex.map(lambda j: fetch(*j), jobs)):
             _cache[key] = res
+    # A long-haul page from a big hub with no fares at all is almost always a
+    # bad Google answer, not a real "no flights": count it as failed.
+    empty = {k for k in jobs if not _cache[k] and k not in failed}
+    for k in empty:
+        logger.warning(f"[alt_origin] Google returned no fares for {k[0]}-{k[1]} {k[2]}")
+    failed |= empty
 
     limit = max_hours  # door-to-door, per direction, for every option alike
     reasons: dict[str, str] = {}
@@ -689,11 +695,16 @@ def search_alt_origins(
     home_failed = any(k[0] == home or k[1] == home for k in failed)
     if not any(g[0] == home for g in gathered) and home_failed and not _bot_check.is_set():
         logger.warning(f"[alt_origin] home search {home}->{destination} failed; retrying once")
-        time.sleep(5)
+        time.sleep(float(os.environ.get("HDF_HOME_RETRY_S", "5")))
         for k in [k for k in failed if k[0] == home or k[1] == home]:
             failed.discard(k)
+            empty.discard(k)
             _cache.pop(k, None)
         g = gather(home)
+        for k in [(home, destination, depart), (destination, home, return_date)]:
+            if k in _cache and not _cache[k] and k not in failed:
+                failed.add(k)
+                empty.add(k)
         if g[1]:
             gathered.append(g)
         g = gather(home, False)
@@ -800,7 +811,9 @@ def search_alt_origins(
         "failed_searches": [f"{o}-{d} {day.isoformat()}" for o, d, day in sorted(failed)],
         "missing_origins": [o for o in origins if o not in {x.origin for x in options}],
         "missing_reasons": {
-            o: ("Google search failed" if any(k[0] == o or k[1] == o for k in failed) else reasons.get(o, "no result"))
+            o: ("Google returned no fares, this may be wrong" if any(k[0] == o or k[1] == o for k in empty)
+                else "Google search failed" if any(k[0] == o or k[1] == o for k in failed)
+                else reasons.get(o, "no result"))
             for o in origins if o not in {x.origin for x in options}
         },
         "elapsed_s": round(time.time() - started, 1),
