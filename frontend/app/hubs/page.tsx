@@ -125,6 +125,15 @@ function OptionCard({ opt, currency, rank }: { opt: AltOriginOption; currency: s
               {opt.faster.legs.map((leg, i) => (
                 <LegRow key={i} leg={leg} currency={currency} />
               ))}
+              {opt.faster.warnings.filter((w) => !opt.warnings.includes(w)).length > 0 && (
+                <ul className="mt-1 text-xs text-amber-700 dark:text-amber-400 list-disc pl-5">
+                  {opt.faster.warnings
+                    .filter((w) => !opt.warnings.includes(w))
+                    .map((w) => (
+                      <li key={w}>{w}</li>
+                    ))}
+                </ul>
+              )}
             </div>
           )}
         </div>
@@ -285,6 +294,12 @@ export default function HubsPage() {
 
         {result && (
           <section className="mt-6">
+            {result.bot_check && (
+              <div className="mb-3 p-3 rounded-md bg-amber-50 dark:bg-amber-900/30 text-amber-800 dark:text-amber-300 text-sm">
+                Google showed a bot check, so the search stopped early and some airports are missing. Wait a while
+                before searching again.
+              </div>
+            )}
             {best && result.home_option && best.savings_vs_home !== null && best.savings_vs_home > 0 ? (
               <p className="text-lg text-gray-900 dark:text-white mb-3">
                 Leaving from <b>{best.origin_city} ({best.origin})</b> saves{' '}

@@ -422,6 +422,7 @@ export interface AltOriginResult {
   options: AltOriginOption[];
   hubs_searched: string[];
   searches: number;
+  bot_check: boolean;
   failed_searches: string[];
   missing_origins: string[];
   missing_reasons: Record<string, string>;

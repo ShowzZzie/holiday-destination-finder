@@ -37,7 +37,7 @@ from fli.models import (
 )
 from fli.search import SearchFlights
 from fli.search._decoders import parse_flight_row
-from fli.search._tfs import PAGE_URL, build_tfs, fetch_payload
+from fli.search._tfs import PAGE_URL, _VERIFICATION, _blocked_page_reason, build_tfs, extract_payload
 
 logger = logging.getLogger(__name__)
 
@@ -223,6 +223,8 @@ def _search_one_way(origin: str, destination: str, day: date, top_n: int = 10, r
                 return res
             time.sleep(5)
             continue
+        except BotCheck:
+            raise SearchFailed(f"{origin}->{destination} {day}: bot check")
         except Exception as e:  # network, parse or 429
             logger.warning(f"[alt_origin] {origin}->{destination} {day} attempt {attempt + 1}: {e}")
             time.sleep(5 * (attempt + 1))
@@ -233,6 +235,12 @@ def _search_one_way(origin: str, destination: str, day: date, top_n: int = 10, r
 # (e.g. Ryanair + Scoot) that the default "Best" results leave out, and the
 # Polish site (gl=PL) prices them in PLN. fli only requests the Best tab, so
 # we build the Cheapest-tab URL ourselves and reuse fli's fetch and decoder.
+class BotCheck(Exception):
+    """Google answered with its 'Verifying...' bot-check page."""
+
+
+_bot_check = threading.Event()
+
 _CHEAPEST_TAB_TFS_FIELD = bytes.fromhex("82010b08feffffffffffffffff01")
 _CHEAPEST_TAB_TFU = "EgoIABAAGAAgAigB"
 _COUNTRY = os.environ.get("HDF_GOOGLE_COUNTRY", "PL")
@@ -255,9 +263,18 @@ def _fetch_cheapest_tab(filters: FlightSearchFilters) -> list | None:
     url = _cheapest_tab_url(filters)
     if not url:
         return None
+    if _bot_check.is_set():
+        raise BotCheck("Google asked for a bot check earlier in this search")
     sf = SearchFlights()
-    inner = fetch_payload(sf.client, url)
+    response = sf.client.get(url, impersonate="chrome", allow_redirects=True)
+    response.raise_for_status()
+    inner = extract_payload(response.text)
     if inner is None:
+        if _blocked_page_reason(response) == _VERIFICATION:
+            # Stop instead of pushing on: more requests make the block worse.
+            _bot_check.set()
+            logger.warning("[alt_origin] Google served a 'Verifying...' bot check; stopping this search")
+            raise BotCheck("Google asked for a bot check")
         return None
     try:
         rows = [item for i in (2, 3) if isinstance(inner[i], list) for item in inner[i][0]]
@@ -398,6 +415,7 @@ def search_alt_origins(
         _airport(h)
 
     started = time.time()
+    _bot_check.clear()
     _cache: dict[tuple[str, str, date], list] = {}
 
     failed: set[tuple[str, str, date]] = set()
@@ -542,6 +560,15 @@ def search_alt_origins(
                 cheap.faster = quick
         options.append(cheap)
 
+    # Drop a quicker option that another airport beats on both price and time.
+    pool = [(x.total, x.door_to_door_hours, x.origin) for x in options] + \
+           [(x.faster.total, x.faster.door_to_door_hours, x.origin) for x in options if x.faster]
+    for o in options:
+        q = o.faster
+        if q and any(t <= q.total and h <= q.door_to_door_hours and org != o.origin
+                     and (t < q.total or h < q.door_to_door_hours) for t, h, org in pool):
+            o.faster = None
+
     home_opt = next((o for o in options if o.is_home), None)
     if home_opt:
         for o in options:
@@ -563,6 +590,7 @@ def search_alt_origins(
         "options": [asdict(o) for o in options],
         "hubs_searched": hub_list,
         "searches": len(_cache),
+        "bot_check": _bot_check.is_set(),
         "failed_searches": [f"{o}-{d} {day.isoformat()}" for o, d, day in sorted(failed)],
         "missing_origins": [o for o in origins if o not in {x.origin for x in options}],
         "missing_reasons": {
@@ -604,6 +632,11 @@ if __name__ == "__main__":
                 q = o["faster"]
                 print(f"         faster: {q['total']:.0f} {r['currency']} in {q['door_to_door_hours']:.1f}h  "
                       + " | ".join(f"{l['kind']} {l['route']} {l['price']:.0f}" for l in q["legs"]))
+                for w in q["warnings"]:
+                    if "self-transfer" in w or "Overnight" in w:
+                        print(f"           ! {w}")
+        if r.get("bot_check"):
+            print("  ! Google showed a bot check, so the search stopped early. Try again later.")
         if r["missing_origins"]:
             for o, why in r["missing_reasons"].items():
                 print(f"  no result for {o}: {why}")
