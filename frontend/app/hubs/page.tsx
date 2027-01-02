@@ -311,7 +311,9 @@ export default function HubsPage() {
               </p>
             ) : (
               <p className="text-lg text-gray-900 dark:text-white mb-3">
-                No price found from {result.home}, so savings can&apos;t be compared.
+                {result.missing_reasons?.[result.home] === 'Google search failed'
+                  ? `The search from ${result.home} failed (Google didn't answer), so savings can't be compared. Try again in a few minutes.`
+                  : `No price found from ${result.home} (${result.missing_reasons?.[result.home] ?? 'no result'}), so savings can't be compared.`}
               </p>
             )}
 

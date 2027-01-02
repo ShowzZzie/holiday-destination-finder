@@ -152,6 +152,7 @@ class Leg:
     booking_url: str | None = None
     estimate: bool = False  # ground prices are estimates
     self_transfer: bool = False  # likely separate tickets inside this fare
+    return_ticket: bool = False  # price covers the way back too (times of that part not known)
 
 
 @dataclass
@@ -230,6 +231,50 @@ def _search_one_way(origin: str, destination: str, day: date, top_n: int = 10, r
             logger.warning(f"[alt_origin] {origin}->{destination} {day} attempt {attempt + 1}: {e}")
             time.sleep(5 * (attempt + 1))
     raise SearchFailed(f"{origin}->{destination} {day}")
+
+
+def _search_round_trip(origin: str, destination: str, day: date, back: date, retries: int = 1):
+    """Round-trip fares: outbound legs, each priced as the whole return ticket.
+
+    Google's first results page for a return search lists outbound flights
+    with the round-trip total. The way-back flight is picked on Google's next
+    page, so its times aren't known here.
+    """
+    filters = FlightSearchFilters(
+        trip_type=TripType.ROUND_TRIP,
+        passenger_info=PassengerInfo(adults=1),
+        flight_segments=[
+            FlightSegment(departure_airport=[[_airport(origin), 0]],
+                          arrival_airport=[[_airport(destination), 0]], travel_date=day.isoformat()),
+            FlightSegment(departure_airport=[[_airport(destination), 0]],
+                          arrival_airport=[[_airport(origin), 0]], travel_date=back.isoformat()),
+        ],
+        seat_type=SeatType.ECONOMY,
+        sort_by=SortBy.CHEAPEST,
+    )
+    ck = (origin, f"{destination}-RT-{back.isoformat()}")
+    cached = _cache_get(ck[0], ck[1], day)
+    if cached is not None:
+        return cached
+    for attempt in range(retries + 1):
+        _pace()
+        try:
+            res = _fetch_cheapest_tab(filters)
+            if res is None:
+                raise RuntimeError("Cheapest tab returned no usable page")
+            # keep outbound rows only (origin -> destination)
+            res = [r for r in res if r.price is not None
+                   and r.legs[0].departure_airport.name.lstrip("_") == origin
+                   and r.legs[-1].arrival_airport.name.lstrip("_") == destination]
+            if res:
+                _cache_put(ck[0], ck[1], day, res)
+            return res
+        except BotCheck:
+            raise SearchFailed(f"{origin}<->{destination} {day}/{back}: bot check")
+        except Exception as e:
+            logger.warning(f"[alt_origin] {origin}<->{destination} return attempt {attempt + 1}: {e}")
+            time.sleep(5 * (attempt + 1))
+    raise SearchFailed(f"{origin}<->{destination} {day}/{back}")
 
 
 # Google Flights' "Cheapest" tab also lists self-transfer combinations
@@ -542,6 +587,26 @@ def search_alt_origins(
             warnings=warnings,
         )
 
+    def assemble_return_ticket(origin: str, rt) -> Option:
+        pos_out, lh, h_out, pos_back, h_back = rt
+        is_home = origin == home
+        legs = [l for l in (pos_out, lh, pos_back) if l is not None]
+        warnings: list[str] = []
+        if pos_out and pos_out.kind == "flight" and \
+                datetime.fromisoformat(pos_out.arrive).date() < datetime.fromisoformat(lh.depart).date():
+            warnings.append(f"Overnight in {HUBS.get(origin, origin)} before the flight")
+        warnings.append("Return flight times not shown: pick the way back on Google and check it connects")
+        if not is_home:
+            warnings.append("Separate tickets: a delay on one leg is not covered by the other")
+        if lh.self_transfer:
+            warnings.append(f"{lh.route} looks like a self-transfer (separate tickets, re-check bags)")
+        if any(l.estimate for l in legs):
+            warnings.append("Bus/train price is an estimate")
+        return Option(origin=origin, origin_city=HUBS.get(origin, origin), is_home=is_home,
+                      total=round(sum(l.price for l in legs), 2), savings_vs_home=None,
+                      extra_hours_vs_home=None, door_to_door_hours=round(h_out + h_back, 1),
+                      legs=legs, warnings=warnings)
+
     # 2. Positioning + candidate itineraries per origin (needs long-haul times first).
     def gather(origin: str):
         out, why = candidates(origin, True)
@@ -549,29 +614,85 @@ def search_alt_origins(
             reasons[origin] = why
             return origin, None, None
         back = None
+        rt = None
         if return_date:
             back, why = candidates(origin, False)
-            if not back:
+            rt = return_ticket(origin)
+            if not back and not rt:
                 reasons[origin] = why
-                return origin, None, None
-        return origin, out, back
+                return origin, None, None, None
+        return origin, out, back, rt
+
+    def return_ticket(origin: str):
+        """Cheapest return-ticket itinerary for this origin, or None."""
+        is_home = origin == home
+        try:
+            fares = _search_round_trip(origin, destination, depart, return_date)
+        except SearchFailed:
+            failed.add((origin, f"{destination}-RT", depart))
+            return None
+        for f in _ranked(fares):
+            lh = _flight_leg(f)
+            lh.return_ticket = True
+            lh.route = f"{lh.route} (return ticket, back {return_date.strftime('%d %b')})"
+            pos_out = pos_back = None
+            if not is_home:
+                pos_out = _best_positioning_out(home, origin, datetime.fromisoformat(lh.depart), cache)
+                if pos_out is None:
+                    continue
+                pos_back = _ground_leg(home, origin, reverse=True)
+                if pos_back is None:  # no ground option: cheapest flight home that day or the next
+                    legs_home = cache(origin, home, return_date) + cache(origin, home, return_date + timedelta(days=1))
+                    if not legs_home:
+                        continue
+                    pos_back = _flight_leg(min(legs_home, key=lambda x: (x.price, x.duration)))
+            h_out = _outbound_hours(pos_out, lh)
+            if limit is not None and h_out > limit:
+                continue
+            # way back assumed as long as the way out (its times aren't known yet)
+            return (pos_out, lh, h_out, pos_back, h_out)
+        return None
 
     with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as ex:
         gathered = [g for g in ex.map(gather, origins) if g[1]]
 
-    fastest_out = min((c[2] for _, out, _ in gathered for c in out), default=None)
-    fastest_back = min((c[2] for _, _, back in gathered if back for c in back), default=None)
+    # The home airport is the baseline for every saving: if its search failed
+    # (not "no flights"), try it once more before giving up.
+    home_failed = any(k[0] == home or k[1] == home for k in failed)
+    if not any(g[0] == home for g in gathered) and home_failed and not _bot_check.is_set():
+        logger.warning(f"[alt_origin] home search {home}->{destination} failed; retrying once")
+        time.sleep(5)
+        for k in [k for k in failed if k[0] == home or k[1] == home]:
+            failed.discard(k)
+            _cache.pop(k, None)
+        g = gather(home)
+        if g[1]:
+            gathered.append(g)
+
+    fastest_out = min((c[2] for _, out, _, _ in gathered for c in out), default=None)
+    fastest_back = min((c[2] for _, _, back, _ in gathered if back for c in back), default=None)
 
     def quickest_reasonable(cands, fastest):
         ok = [c for c in cands if fastest is not None and c[2] <= fastest * _REASONABLE_FACTOR]
         return min(ok, key=_cost) if ok else min(cands, key=lambda c: (c[2], _cost(c)))
 
     options: list[Option] = []
-    for origin, out, back in gathered:
-        cheap = assemble(origin, out[0], back[0] if back else None)
+    for origin, out, back, rt in gathered:
+        cheap = assemble(origin, out[0], back[0] if back else None) if (not return_date or back) else None
+        if rt:
+            rt_opt = assemble_return_ticket(origin, rt)
+            if cheap is None or rt_opt.total < cheap.total:
+                if cheap is not None:
+                    rt_opt.warnings.append(
+                        f"Return ticket is {cheap.total - rt_opt.total:.0f} {CURRENCY} cheaper than two one-ways")
+                cheap = rt_opt
+        if cheap is None:
+            continue
         quick_out = quickest_reasonable(out, fastest_out)
         quick_back = quickest_reasonable(back, fastest_back) if back else None
-        if quick_out is not out[0] or (back and quick_back is not back[0]):
+        if return_date and not back:
+            pass  # only a return ticket: no one-way alternative to offer
+        elif quick_out is not out[0] or (back and quick_back is not back[0]):
             quick = assemble(origin, quick_out, quick_back)
             # only worth showing when it saves real time
             if quick.door_to_door_hours <= cheap.door_to_door_hours * 0.8:
