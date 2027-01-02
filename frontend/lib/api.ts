@@ -457,3 +457,95 @@ export async function searchAltOrigins(params: {
   }
   return response.json();
 }
+
+// ---------------------------------------------------------------- month search
+
+export interface MonthFare {
+  price: number;
+  duration_min: number;
+  stops: number;
+  route: string;
+  airlines: string[];
+  depart: string | null;
+  arrive: string | null;
+}
+
+export interface MonthOption {
+  origin: string;
+  origin_city: string;
+  is_home: boolean;
+  depart: string;
+  return_date: string;
+  days: number;
+  ticket_price: number;
+  transfer_price: number;
+  transfer_kind: 'bus' | 'train' | 'flight' | null;
+  total: number;
+  savings_vs_home: number | null;
+  checked: boolean;
+  calendar_price: number;
+  outbound: MonthFare | null;
+  quicker: (MonthFare & { total: number }) | null;
+  url: string | null;
+}
+
+export interface MonthDay {
+  depart: string;
+  return_date: string;
+  total: number;
+  days: number;
+  origin: string;
+}
+
+export interface MonthResult {
+  home: string;
+  destination: string;
+  month: string;
+  return_month: string | null;
+  min_days: number;
+  max_days: number;
+  lengths_checked: number[];
+  base_length: number;
+  deep_origins: string[];
+  currency: string;
+  home_option: MonthOption | null;
+  options: MonthOption[];
+  days: MonthDay[];
+  missing_reasons: Record<string, string>;
+  failed_searches: string[];
+  requests_used: number;
+  requests_cached: number;
+  requests_left: number | null;
+  elapsed_s: number;
+}
+
+export async function searchMonth(params: {
+  home: string;
+  destination: string;
+  month: string;
+  returnMonth?: string;
+  minDays: number;
+  maxDays: number;
+  hubs: string[];
+}, signal?: AbortSignal): Promise<MonthResult> {
+  const qs = new URLSearchParams({
+    home: params.home,
+    destination: params.destination,
+    month: params.month,
+    min_days: String(params.minDays),
+    max_days: String(params.maxDays),
+    hubs: params.hubs.join(','),
+  });
+  if (params.returnMonth) qs.set('return_month', params.returnMonth);
+
+  const response = await fetch(`${API_BASE_URL}/alt-origin/month?${qs.toString()}`, {
+    headers: getAuthHeaders(),
+    signal,
+  });
+  if (!response.ok) {
+    let detail = await response.text();
+    try { detail = JSON.parse(detail).detail ?? detail; } catch { /* plain text */ }
+    throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+  }
+  return response.json();
+}

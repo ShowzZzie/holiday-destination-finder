@@ -1134,3 +1134,32 @@ def alt_origin(
         return search_alt_origins(home, destination, departure, return_date, hub_list, max_hours=max_hours)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
+
+
+@app.get("/alt-origin/month", dependencies=[Depends(search_endpoint)])
+def alt_origin_month(
+    home: str = Query("WRO", description="Home airport IATA code"),
+    destination: str = Query(..., description="Destination airport IATA code (e.g., NRT)"),
+    month: str = Query(..., pattern=r"^\d{4}-\d{2}$", description="Departure month (YYYY-MM)"),
+    return_month: Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}$", description="Return month (YYYY-MM), optional"),
+    min_days: int = Query(10, ge=1, le=60, description="Shortest trip, days"),
+    max_days: int = Query(14, ge=1, le=60, description="Longest trip, days"),
+    hubs: Optional[str] = Query(None, description="Comma-separated hub IATA codes; defaults to the built-in hub list"),
+):
+    """
+    Cheapest dates and departure airport for a return trip leaving in a month.
+    Uses metered SerpApi requests (roughly 35 for the full hub list).
+    """
+    from .month_search import SerpApiError, search_month
+
+    home = home.strip().upper()
+    destination = destination.strip().upper()
+    hub_list = None if hubs is None else [h.strip().upper() for h in hubs.split(",") if h.strip()]
+    if not all(_IATA_PATTERN.match(c) for c in (home, destination, *(hub_list or []))):
+        raise HTTPException(status_code=422, detail="Airport codes must be 3-letter IATA codes")
+    try:
+        return search_month(home, destination, month, min_days, max_days, return_month, hub_list)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except SerpApiError as e:
+        raise HTTPException(status_code=503, detail=str(e))

@@ -1,9 +1,37 @@
 'use client';
 
-import { useMemo, useRef, useState } from 'react';
-import { searchAltOrigins, type AltOriginOption, type AltOriginResult, type AltOriginLeg } from '@/lib/api';
+import { useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  searchAltOrigins,
+  searchMonth,
+  type AltOriginOption,
+  type AltOriginResult,
+  type AltOriginLeg,
+  type MonthResult,
+} from '@/lib/api';
+import MonthResults from './MonthResults';
 
 const DEFAULT_HUBS = ['WAW', 'PRG', 'VIE', 'BUD', 'BER', 'FRA', 'MUC', 'AMS', 'CDG', 'LHR', 'ZRH', 'CPH', 'ARN', 'HEL', 'IST'];
+
+// Read in the browser only: the page is prerendered, maybe in an earlier month.
+const noSubscribe = () => () => {};
+const currentMonth = () => {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+};
+
+// This month and the next ten: about as far ahead as airlines sell.
+function monthOptions(current: string) {
+  if (!current) return [];
+  const now = new Date(`${current}-01T12:00:00`);
+  return Array.from({ length: 11 }, (_, i) => {
+    const d = new Date(now.getFullYear(), now.getMonth() + i, 1);
+    return {
+      value: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`,
+      label: d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' }),
+    };
+  });
+}
 
 function fmtMoney(n: number, cur: string) {
   return `${Math.round(n).toLocaleString('pl-PL')} ${cur}`;
@@ -148,6 +176,14 @@ function OptionCard({ opt, currency, rank }: { opt: AltOriginOption; currency: s
 }
 
 export default function HubsPage() {
+  const [mode, setMode] = useState<'month' | 'dates'>('month');
+  const [month, setMonth] = useState('');
+  const [returnMonth, setReturnMonth] = useState('');
+  const [minDays, setMinDays] = useState('10');
+  const [maxDays, setMaxDays] = useState('14');
+  const [monthResult, setMonthResult] = useState<MonthResult | null>(null);
+  const thisMonth = useSyncExternalStore(noSubscribe, currentMonth, () => '');
+  const months = useMemo(() => monthOptions(thisMonth), [thisMonth]);
   const [home, setHome] = useState('WRO');
   const [destination, setDestination] = useState('BKK');
   const [departure, setDeparture] = useState('');
@@ -162,36 +198,87 @@ export default function HubsPage() {
 
   const best = useMemo(() => result?.options.find((o) => !o.is_home) ?? null, [result]);
 
-  async function run(e: React.FormEvent) {
-    e.preventDefault();
-    setError(null);
-    setResult(null);
-    if (!departure) {
-      setError('Pick a departure date.');
-      return;
-    }
+  // Runs one search at a time; a newer one cancels the older.
+  async function runSearch(search: (signal: AbortSignal) => Promise<void>) {
     abortRef.current?.abort();
     const ctrl = new AbortController();
     abortRef.current = ctrl;
+    setError(null);
     setLoading(true);
     try {
+      await search(ctrl.signal);
+    } catch (err) {
+      if ((err as Error).name !== 'AbortError') setError((err as Error).message);
+    } finally {
+      if (abortRef.current === ctrl) setLoading(false);
+    }
+  }
+
+  function compareDates(dep: string, ret: string) {
+    setResult(null);
+    return runSearch(async (signal) => {
       const r = await searchAltOrigins(
         {
           home: home.trim().toUpperCase(),
           destination: destination.trim().toUpperCase(),
-          departure,
-          returnDate: returnDate || undefined,
+          departure: dep,
+          returnDate: ret || undefined,
           hubs,
           maxHours: maxHours ? Number(maxHours) : undefined,
         },
-        ctrl.signal,
+        signal,
       );
       setResult(r);
-    } catch (err) {
-      if ((err as Error).name !== 'AbortError') setError((err as Error).message);
-    } finally {
-      setLoading(false);
+    });
+  }
+
+  function scanMonth() {
+    setMonthResult(null);
+    return runSearch(async (signal) => {
+      const r = await searchMonth(
+        {
+          home: home.trim().toUpperCase(),
+          destination: destination.trim().toUpperCase(),
+          month,
+          returnMonth: returnMonth || undefined,
+          minDays: Number(minDays),
+          maxDays: Number(maxDays),
+          hubs,
+        },
+        signal,
+      );
+      setMonthResult(r);
+    });
+  }
+
+  function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (mode === 'month') {
+      if (Number(maxDays) < Number(minDays)) {
+        setError('The longest trip must be at least as long as the shortest.');
+        return;
+      }
+      scanMonth();
+    } else {
+      compareDates(departure, returnDate);
     }
+  }
+
+  // From a month result: open the exact-date comparison for those dates.
+  function pickDates(dep: string, ret: string) {
+    setDeparture(dep);
+    setReturnDate(ret);
+    setMode('dates');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    compareDates(dep, ret);
+  }
+
+  function switchMode(m: 'month' | 'dates') {
+    if (m === mode) return;
+    abortRef.current?.abort();
+    setLoading(false);
+    setError(null);
+    setMode(m);
   }
 
   function toggleHub(h: string) {
@@ -210,7 +297,23 @@ export default function HubsPage() {
           bus, train or flight to get there.
         </p>
 
-        <form onSubmit={run} className="grid grid-cols-2 md:grid-cols-4 gap-3 bg-white dark:bg-gray-800 p-4 rounded-lg border border-gray-200 dark:border-gray-700">
+        <div className="inline-flex mb-3 rounded-md border border-gray-300 dark:border-gray-700 overflow-hidden">
+          {([['month', 'Whole month'], ['dates', 'Exact dates']] as const).map(([m, label]) => (
+            <button
+              key={m}
+              type="button"
+              aria-pressed={mode === m}
+              onClick={() => switchMode(m)}
+              className={`px-4 py-1.5 text-sm font-medium cursor-pointer ${
+                mode === m ? 'bg-indigo-600 text-white' : 'bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-300'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <form onSubmit={submit} className="grid grid-cols-2 md:grid-cols-4 gap-3 bg-white dark:bg-gray-800 p-4 rounded-lg border border-gray-200 dark:border-gray-700">
           <label className="text-sm text-gray-700 dark:text-gray-300">
             Home airport
             <input className={input} value={home} onChange={(e) => setHome(e.target.value)} maxLength={3} required />
@@ -219,14 +322,47 @@ export default function HubsPage() {
             Destination airport
             <input className={input} value={destination} onChange={(e) => setDestination(e.target.value)} maxLength={3} required />
           </label>
-          <label className="text-sm text-gray-700 dark:text-gray-300">
-            Departure
-            <input type="date" className={input} value={departure} onChange={(e) => setDeparture(e.target.value)} required />
-          </label>
-          <label className="text-sm text-gray-700 dark:text-gray-300">
-            Return (optional)
-            <input type="date" className={input} value={returnDate} min={departure || undefined} onChange={(e) => setReturnDate(e.target.value)} />
-          </label>
+          {mode === 'dates' ? (
+            <>
+              <label className="text-sm text-gray-700 dark:text-gray-300">
+                Departure
+                <input type="date" className={input} value={departure} onChange={(e) => setDeparture(e.target.value)} required />
+              </label>
+              <label className="text-sm text-gray-700 dark:text-gray-300">
+                Return (optional)
+                <input type="date" className={input} value={returnDate} min={departure || undefined} onChange={(e) => setReturnDate(e.target.value)} />
+              </label>
+            </>
+          ) : (
+            <>
+              <label className="text-sm text-gray-700 dark:text-gray-300">
+                Leave in
+                <select className={input} value={month} onChange={(e) => setMonth(e.target.value)} required>
+                  <option value="">Pick a month</option>
+                  {months.map((m) => (
+                    <option key={m.value} value={m.value}>{m.label}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="text-sm text-gray-700 dark:text-gray-300">
+                Return in (optional)
+                <select className={input} value={returnMonth} onChange={(e) => setReturnMonth(e.target.value)}>
+                  <option value="">Any month</option>
+                  {months.filter((m) => m.value >= month).map((m) => (
+                    <option key={m.value} value={m.value}>{m.label}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="text-sm text-gray-700 dark:text-gray-300">
+                Shortest trip (days)
+                <input type="number" min={1} max={60} className={input} value={minDays} onChange={(e) => setMinDays(e.target.value)} required />
+              </label>
+              <label className="text-sm text-gray-700 dark:text-gray-300">
+                Longest trip (days)
+                <input type="number" min={1} max={60} className={input} value={maxDays} onChange={(e) => setMaxDays(e.target.value)} required />
+              </label>
+            </>
+          )}
 
           <div className="col-span-2 md:col-span-4">
             <div className="text-sm text-gray-700 dark:text-gray-300 mb-1.5">Hubs to check</div>
@@ -248,29 +384,31 @@ export default function HubsPage() {
             </div>
           </div>
 
-          <div className="col-span-2 md:col-span-4">
-            <button
-              type="button"
-              onClick={() => setShowMore((v) => !v)}
-              className="text-sm text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
-            >
-              {showMore ? 'Hide more options' : 'More options'}
-            </button>
-            {showMore && (
-              <label className="mt-2 block text-sm text-gray-700 dark:text-gray-300 max-w-xs">
-                Max journey time, door to door, each way (hours)
-                <input
-                  type="number"
-                  min={1}
-                  max={96}
-                  className={input}
-                  value={maxHours}
-                  placeholder="no limit"
-                  onChange={(e) => setMaxHours(e.target.value)}
-                />
-              </label>
-            )}
-          </div>
+          {mode === 'dates' && (
+            <div className="col-span-2 md:col-span-4">
+              <button
+                type="button"
+                onClick={() => setShowMore((v) => !v)}
+                className="text-sm text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+              >
+                {showMore ? 'Hide more options' : 'More options'}
+              </button>
+              {showMore && (
+                <label className="mt-2 block text-sm text-gray-700 dark:text-gray-300 max-w-xs">
+                  Max journey time, door to door, each way (hours)
+                  <input
+                    type="number"
+                    min={1}
+                    max={96}
+                    className={input}
+                    value={maxHours}
+                    placeholder="no limit"
+                    onChange={(e) => setMaxHours(e.target.value)}
+                  />
+                </label>
+              )}
+            </div>
+          )}
 
           <div className="col-span-2 md:col-span-4 flex items-center gap-3">
             <button
@@ -278,11 +416,11 @@ export default function HubsPage() {
               disabled={loading}
               className="px-5 py-2 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-medium cursor-pointer"
             >
-              {loading ? 'Searching…' : 'Compare departures'}
+              {loading ? 'Searching…' : mode === 'month' ? 'Find cheapest dates' : 'Compare departures'}
             </button>
             {loading && (
               <span className="text-sm text-gray-500 dark:text-gray-400">
-                Checking {hubs.length + 1} airports. This takes about {returnDate ? 'a minute' : '30 seconds'}.
+                Checking {hubs.length + 1} airports. This takes about {mode === 'month' || returnDate ? 'a minute' : '30 seconds'}.
               </span>
             )}
           </div>
@@ -292,7 +430,9 @@ export default function HubsPage() {
           <div className="mt-4 p-3 rounded-md bg-red-50 dark:bg-red-900/30 text-red-800 dark:text-red-300 text-sm">{error}</div>
         )}
 
-        {result && (
+        {mode === 'month' && monthResult && <MonthResults result={monthResult} onPick={pickDates} />}
+
+        {mode === 'dates' && result && (
           <section className="mt-6">
             {result.bot_check && (
               <div className="mb-3 p-3 rounded-md bg-amber-50 dark:bg-amber-900/30 text-amber-800 dark:text-amber-300 text-sm">
