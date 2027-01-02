@@ -197,8 +197,16 @@ def _search_one_way(origin: str, destination: str, day: date, top_n: int = 10, r
         try:
             res = SearchFlights().search(filters, top_n=top_n, currency=CURRENCY) or []
             res = [r for r in res if r.price is not None]
-            _cache_put(origin, destination, day, res)
-            return res
+            if res:
+                _cache_put(origin, destination, day, res)
+                return res
+            # An empty answer is often Google's bot check ("Verifying...")
+            # parsed as zero flights, not a real "no route". Retry once, then
+            # return it uncached so a later search asks again.
+            if attempt >= 1:
+                return res
+            time.sleep(5)
+            continue
         except Exception as e:  # network, parse or 429
             logger.warning(f"[alt_origin] {origin}->{destination} {day} attempt {attempt + 1}: {e}")
             time.sleep(5 * (attempt + 1))
