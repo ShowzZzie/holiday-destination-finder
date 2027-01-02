@@ -154,7 +154,7 @@ export default function MonthResults({ result, onPick }: { result: MonthResult; 
   if (!result.options.length) headline = 'No return tickets found for this month.';
   else if (!home) headline = `No price found from ${result.home}, so savings can't be compared.`;
   else if (best && (best.savings_vs_home ?? 0) > 0)
-    headline = `${best.slower ? 'Best deal' : 'Cheapest'}: ${best.origin_city} (${best.origin}), ${day(best.depart)} to ${day(best.return_date)}, ${money(best.total, cur)} in total. That's ${money(best.savings_vs_home!, cur)} less than the best dates from ${result.home}.`;
+    headline = `Best deal: ${best.origin_city} (${best.origin}), ${day(best.depart)} to ${day(best.return_date)}, ${money(best.total, cur)} in total. That's ${money(best.savings_vs_home!, cur)} less than the best dates from ${result.home}.`;
   else headline = `Cheapest: ${result.home}, ${day(home.depart)} to ${day(home.return_date)}, ${money(home.total, cur)}. No checked airport beats it.`;
 
   return (
