@@ -133,7 +133,11 @@ export default function MonthResults({ result, onPick }: { result: MonthResult; 
   const cur = result.currency;
   const best = result.options.find((o) => o.checked && !o.is_home);
   const home = result.home_option;
-  const missing = Object.entries(result.missing_reasons);
+  const byReason = new Map<string, string[]>();
+  for (const [origin, why] of Object.entries(result.missing_reasons)) {
+    byReason.set(why, [...(byReason.get(why) ?? []), origin]);
+  }
+  const missing = [...byReason].map(([why, origins]) => `${origins.join(', ')} (${why})`).join('; ');
 
   let headline: string;
   if (!result.options.length) headline = 'No return tickets found for this month.';
@@ -157,7 +161,7 @@ export default function MonthResults({ result, onPick }: { result: MonthResult; 
           <> {result.deep_origins.join(', ')} also for {result.lengths_checked.filter((n) => n !== result.base_length).join(', ')} days.</>
         )}{' '}
         Getting to the airport is an estimate; check that it connects before you book.
-        {missing.length > 0 && <> Not shown: {missing.map(([o, why]) => `${o} (${why})`).join(', ')}.</>}
+        {missing && <> Not shown: {missing}.</>}
         {result.failed_searches.length > 0 && <> {result.failed_searches.length} price requests failed, so some options may be missing.</>}{' '}
         Used {result.requests_used} SerpApi requests in {result.elapsed_s}s
         {result.requests_left !== null && <>, {result.requests_left} left this month</>}.
