@@ -14,6 +14,7 @@ from different hubs would be bought anyway.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import logging
 import os
@@ -35,6 +36,8 @@ from fli.models import (
     TripType,
 )
 from fli.search import SearchFlights
+from fli.search._decoders import parse_flight_row
+from fli.search._tfs import PAGE_URL, build_tfs, fetch_payload
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +85,12 @@ GROUND_BUFFER = timedelta(hours=3)
 
 _MAX_WORKERS = 3
 
+# Low-cost carriers that don't sell through-tickets with other airlines: an
+# itinerary that mixes one of these with another airline is almost always
+# a Google "self-transfer" combination of separate tickets.
+_LCC = {"FR", "RK", "W6", "W4", "W9", "U2", "EC", "TR", "G9", "3L", "PC", "VY", "DY", "D8",
+        "6E", "IX", "AK", "D7", "FD", "3K", "VJ", "HV", "EW", "LS", "BY", "V7", "5O", "XQ", "ZB"}
+
 # Google soft-blocks bursts (it starts answering with empty pages). Keep a
 # global gap between requests and cache answers on disk, so a repeated or
 # overlapping search costs nothing.
@@ -102,7 +111,7 @@ def _pace() -> None:
 
 
 def _cache_path(origin: str, destination: str, day: date) -> Path:
-    key = f"{origin}-{destination}-{day.isoformat()}-{CURRENCY}"
+    key = f"{origin}-{destination}-{day.isoformat()}-{CURRENCY}-{_COUNTRY}-cheapest-v2"
     return _CACHE_DIR / (hashlib.sha1(key.encode()).hexdigest()[:16] + ".pkl")
 
 
@@ -142,6 +151,7 @@ class Leg:
     route: str = ""  # e.g. "PRG-SHJ-BKK"
     booking_url: str | None = None
     estimate: bool = False  # ground prices are estimates
+    self_transfer: bool = False  # likely separate tickets inside this fare
 
 
 @dataclass
@@ -195,7 +205,9 @@ def _search_one_way(origin: str, destination: str, day: date, top_n: int = 10, r
     for attempt in range(retries + 1):
         _pace()
         try:
-            res = SearchFlights().search(filters, top_n=top_n, currency=CURRENCY) or []
+            res = _fetch_cheapest_tab(filters)
+            if not res:  # fall back to fli's standard (Best tab) search
+                res = SearchFlights().search(filters, top_n=top_n, currency=CURRENCY) or []
             res = [r for r in res if r.price is not None]
             if res:
                 _cache_put(origin, destination, day, res)
@@ -211,6 +223,49 @@ def _search_one_way(origin: str, destination: str, day: date, top_n: int = 10, r
             logger.warning(f"[alt_origin] {origin}->{destination} {day} attempt {attempt + 1}: {e}")
             time.sleep(5 * (attempt + 1))
     raise SearchFailed(f"{origin}->{destination} {day}")
+
+
+# Google Flights' "Cheapest" tab also lists self-transfer combinations
+# (e.g. Ryanair + Scoot) that the default "Best" results leave out, and the
+# Polish site (gl=PL) prices them in PLN. fli only requests the Best tab, so
+# we build the Cheapest-tab URL ourselves and reuse fli's fetch and decoder.
+_CHEAPEST_TAB_TFS_FIELD = bytes.fromhex("82010b08feffffffffffffffff01")
+_CHEAPEST_TAB_TFU = "EgoIABAAGAAgAigB"
+_COUNTRY = os.environ.get("HDF_GOOGLE_COUNTRY", "PL")
+
+
+def _cheapest_tab_url(filters: FlightSearchFilters) -> str | None:
+    tfs = build_tfs(filters)
+    raw = base64.urlsafe_b64decode(tfs + "=" * (-len(tfs) % 4))
+    tail = b"\x98\x01"
+    i = raw.rfind(tail)
+    if i < 0:
+        return None
+    raw = raw[:i] + _CHEAPEST_TAB_TFS_FIELD + raw[i:]
+    tfs2 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    return f"{PAGE_URL}/search?tfs={tfs2}&tfu={_CHEAPEST_TAB_TFU}&hl=en&gl={_COUNTRY}&curr={CURRENCY}"
+
+
+def _fetch_cheapest_tab(filters: FlightSearchFilters) -> list | None:
+    """Rows from the Cheapest tab, or None when the page had no usable payload."""
+    url = _cheapest_tab_url(filters)
+    if not url:
+        return None
+    sf = SearchFlights()
+    inner = fetch_payload(sf.client, url)
+    if inner is None:
+        return None
+    try:
+        rows = [item for i in (2, 3) if isinstance(inner[i], list) for item in inner[i][0]]
+    except (IndexError, TypeError):
+        return None
+    out = []
+    for row in rows:
+        try:
+            out.append(parse_flight_row(row))
+        except (AttributeError, KeyError, ValueError, TypeError):
+            continue
+    return out
 
 
 def _booking_url(flight) -> str | None:
@@ -229,8 +284,11 @@ def _flight_leg(f) -> Leg:
         a = l.airline.name.lstrip("_")
         if a not in airlines:
             airlines.append(a)
+    carriers = {l.airline.name.lstrip("_") for l in f.legs}
+    self_transfer = len(carriers) > 1 and bool(carriers & _LCC)
     return Leg(
         kind="flight",
+        self_transfer=self_transfer,
         origin=codes[0],
         destination=codes[-1],
         price=float(f.price),
@@ -445,6 +503,9 @@ def search_alt_origins(
 
         if not is_home:
             warnings.append("Separate tickets: a delay on one leg is not covered by the other")
+        for l in legs:
+            if l.self_transfer:
+                warnings.append(f"{l.route} looks like a self-transfer (separate tickets, re-check bags)")
         if any(l.estimate for l in legs):
             warnings.append("Bus/train price is an estimate")
 
