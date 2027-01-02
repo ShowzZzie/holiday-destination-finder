@@ -76,6 +76,11 @@ function OptionCard({ opt, currency, rank }: { opt: AltOriginOption; currency: s
           {opt.is_home ? 'Home airport' : opt.origin_city}
         </span>
         <span className="text-lg font-semibold text-gray-900 dark:text-white">{fmtMoney(opt.total, currency)}</span>
+        {!opt.ordinary_tickets && (
+          <span className="text-xs font-medium px-2 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">
+            separate tickets only
+          </span>
+        )}
         {saves !== null && !opt.is_home && (
           <span
             className={`text-sm font-medium px-2 py-0.5 rounded ${
@@ -114,6 +119,20 @@ function OptionCard({ opt, currency, rank }: { opt: AltOriginOption; currency: s
               ))}
             </ul>
           )}
+          {opt.self_transfer_deal && (
+            <div className="mt-3 pt-2 border-t border-gray-100 dark:border-gray-700">
+              <div className="text-sm font-medium text-gray-900 dark:text-white">
+                With separate tickets: {fmtMoney(opt.self_transfer_deal.total, currency)} in{' '}
+                {fmtHours(opt.self_transfer_deal.door_to_door_hours)}{' '}
+                <span className="font-normal text-gray-500 dark:text-gray-400">
+                  ({fmtMoney(opt.total - opt.self_transfer_deal.total, currency)} less, no protection if you miss a connection)
+                </span>
+              </div>
+              {opt.self_transfer_deal.legs.map((leg, i) => (
+                <LegRow key={i} leg={leg} currency={currency} />
+              ))}
+            </div>
+          )}
           {opt.faster && (
             <div className="mt-3 pt-2 border-t border-gray-100 dark:border-gray-700">
               <div className="text-sm font-medium text-gray-900 dark:text-white">
@@ -136,6 +155,22 @@ function OptionCard({ opt, currency, rank }: { opt: AltOriginOption; currency: s
               )}
             </div>
           )}
+          {opt.google_url && (
+            <a
+              href={opt.google_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="mt-3 inline-block text-sm text-indigo-600 dark:text-indigo-400 hover:underline"
+            >
+              Check {opt.origin} on Google Flights (may show fares this search missed)
+            </a>
+          )}
+        </div>
+      )}
+      {!open && opt.self_transfer_deal && (
+        <div className="px-4 pb-2 -mt-1 text-xs text-gray-500 dark:text-gray-400">
+          Separate tickets: {fmtMoney(opt.self_transfer_deal.total, currency)} in{' '}
+          {fmtHours(opt.self_transfer_deal.door_to_door_hours)}
         </div>
       )}
       {!open && opt.faster && (

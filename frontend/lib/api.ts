@@ -409,6 +409,9 @@ export interface AltOriginOption {
   legs: AltOriginLeg[];
   warnings: string[];
   faster: AltOriginOption | null;
+  ordinary_tickets: boolean;
+  self_transfer_deal: AltOriginOption | null;
+  google_url: string | null;
 }
 
 export interface AltOriginResult {
