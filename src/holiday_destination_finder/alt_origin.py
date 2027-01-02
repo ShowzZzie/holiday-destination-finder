@@ -22,6 +22,7 @@ import pickle
 import threading
 import time
 from pathlib import Path
+from urllib.parse import quote
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, asdict
 from datetime import date, datetime, timedelta
@@ -169,6 +170,13 @@ class Option:
     # A quicker itinerary from the same airport when the cheapest one is
     # much slower than the fastest way to the destination.
     faster: "Option | None" = None
+    # False when every fare found from this airport involves separate tickets.
+    ordinary_tickets: bool = True
+    # A cheaper fare from the same airport that needs separate tickets
+    # (self-transfer). Shown apart so airports are compared like for like.
+    self_transfer_deal: "Option | None" = None
+    # Google Flights search for this airport, to see fares the scraper missed.
+    google_url: str | None = None
 
 
 # ---------------------------------------------------------------- flights
@@ -357,6 +365,11 @@ def _booking_url(flight) -> str | None:
         return None
 
 
+def _flight_leg_is_self_transfer(f) -> bool:
+    carriers = {l.airline.name.lstrip("_") for l in f.legs}
+    return len(carriers) > 1 and bool(carriers & _LCC)
+
+
 def _flight_leg(f) -> Leg:
     codes = [f.legs[0].departure_airport.name.lstrip("_")] + [
         l.arrival_airport.name.lstrip("_") for l in f.legs
@@ -366,8 +379,7 @@ def _flight_leg(f) -> Leg:
         a = l.airline.name.lstrip("_")
         if a not in airlines:
             airlines.append(a)
-    carriers = {l.airline.name.lstrip("_") for l in f.legs}
-    self_transfer = len(carriers) > 1 and bool(carriers & _LCC)
+    self_transfer = _flight_leg_is_self_transfer(f)
     return Leg(
         kind="flight",
         self_transfer=self_transfer,
@@ -512,20 +524,25 @@ def search_alt_origins(
     # door-to-door time found for the route (per direction).
     _REASONABLE_FACTOR = 1.5
 
-    def _ranked(flights: list) -> list:
+    def _ranked(flights: list, ordinary: bool = True) -> list:
+        if ordinary:  # like-for-like: leave out fares built from separate tickets
+            flights = [f for f in flights if not _flight_leg_is_self_transfer(f)]
         if limit is not None:  # a flight alone longer than the limit can't pass
             flights = [f for f in flights if f.duration / 60 <= limit]
         # cheapest first; on equal price, the shorter flight
         return sorted(flights, key=lambda f: (f.price, f.duration))[:_CANDIDATES]
 
-    def candidates(origin: str, outbound: bool):
+    def candidates(origin: str, outbound: bool, ordinary: bool = True):
         """[(positioning leg or None, long-haul leg, hours)] within the limit, cheapest first."""
         is_home = origin == home
         flights = cache(origin, destination, depart) if outbound else cache(destination, origin, return_date)
         if not flights:
             return [], (f"no flight to {destination}" if outbound else f"no flight back from {destination}")
         found, no_position = [], False
-        for f in _ranked(flights):
+        ranked = _ranked(flights, ordinary)
+        if not ranked and ordinary and _ranked(flights, False):
+            return [], "only separate-ticket fares found"
+        for f in ranked:
             lh = _flight_leg(f)
             pos = None
             if not is_home:
@@ -608,30 +625,38 @@ def search_alt_origins(
                       legs=legs, warnings=warnings)
 
     # 2. Positioning + candidate itineraries per origin (needs long-haul times first).
-    def gather(origin: str):
-        out, why = candidates(origin, True)
+    def gather(origin: str, ordinary: bool = True):
+        out, why = candidates(origin, True, ordinary)
         if not out:
-            reasons[origin] = why
-            return origin, None, None
+            if ordinary:
+                reasons[origin] = why
+            return origin, None, None, None
         back = None
         rt = None
         if return_date:
-            back, why = candidates(origin, False)
-            rt = return_ticket(origin)
+            back, why = candidates(origin, False, ordinary)
+            rt = return_ticket(origin, ordinary)
             if not back and not rt:
-                reasons[origin] = why
+                if ordinary:
+                    reasons[origin] = why
                 return origin, None, None, None
         return origin, out, back, rt
 
-    def return_ticket(origin: str):
+    _rt_fares: dict[str, list | None] = {}
+
+    def return_ticket(origin: str, ordinary: bool = True):
         """Cheapest return-ticket itinerary for this origin, or None."""
         is_home = origin == home
-        try:
-            fares = _search_round_trip(origin, destination, depart, return_date)
-        except SearchFailed:
-            failed.add((origin, f"{destination}-RT", depart))
+        if origin not in _rt_fares:
+            try:
+                _rt_fares[origin] = _search_round_trip(origin, destination, depart, return_date)
+            except SearchFailed:
+                failed.add((origin, f"{destination}-RT", depart))
+                _rt_fares[origin] = None
+        fares = _rt_fares[origin]
+        if fares is None:
             return None
-        for f in _ranked(fares):
+        for f in _ranked(fares, ordinary):
             lh = _flight_leg(f)
             lh.return_ticket = True
             lh.route = f"{lh.route} (return ticket, back {return_date.strftime('%d %b')})"
@@ -655,6 +680,9 @@ def search_alt_origins(
 
     with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as ex:
         gathered = [g for g in ex.map(gather, origins) if g[1]]
+        # Same again with separate-ticket fares allowed (no new Google pages:
+        # these reuse the pages fetched above).
+        gathered_st = {g[0]: g for g in ex.map(lambda o: gather(o, False), origins) if g[1]}
 
     # The home airport is the baseline for every saving: if its search failed
     # (not "no flights"), try it once more before giving up.
@@ -668,6 +696,9 @@ def search_alt_origins(
         g = gather(home)
         if g[1]:
             gathered.append(g)
+        g = gather(home, False)
+        if g[1]:
+            gathered_st[home] = g
 
     fastest_out = min((c[2] for _, out, _, _ in gathered for c in out), default=None)
     fastest_back = min((c[2] for _, _, back, _ in gathered if back for c in back), default=None)
@@ -676,8 +707,7 @@ def search_alt_origins(
         ok = [c for c in cands if fastest is not None and c[2] <= fastest * _REASONABLE_FACTOR]
         return min(ok, key=_cost) if ok else min(cands, key=lambda c: (c[2], _cost(c)))
 
-    options: list[Option] = []
-    for origin, out, back, rt in gathered:
+    def cheapest(origin, out, back, rt) -> Option | None:
         cheap = assemble(origin, out[0], back[0] if back else None) if (not return_date or back) else None
         if rt:
             rt_opt = assemble_return_ticket(origin, rt)
@@ -686,8 +716,25 @@ def search_alt_origins(
                     rt_opt.warnings.append(
                         f"Return ticket is {cheap.total - rt_opt.total:.0f} {CURRENCY} cheaper than two one-ways")
                 cheap = rt_opt
+        return cheap
+
+    def google_url(origin: str) -> str:
+        q = f"Flights from {origin} to {destination} on {depart.isoformat()}"
+        q += f" returning {return_date.isoformat()}" if return_date else " one way"
+        return ("https://www.google.com/travel/flights?hl=en&gl=PL&curr=" + CURRENCY
+                + "&q=" + quote(q))
+
+    options: list[Option] = []
+    done = set()
+    for origin, out, back, rt in gathered:
+        done.add(origin)
+        cheap = cheapest(origin, out, back, rt)
         if cheap is None:
             continue
+        st = gathered_st.get(origin)
+        st_opt = cheapest(*st) if st else None
+        if st_opt and st_opt.total < cheap.total:
+            cheap.self_transfer_deal = st_opt
         quick_out = quickest_reasonable(out, fastest_out)
         quick_back = quickest_reasonable(back, fastest_back) if back else None
         if return_date and not back:
@@ -698,6 +745,22 @@ def search_alt_origins(
             if quick.door_to_door_hours <= cheap.door_to_door_hours * 0.8:
                 cheap.faster = quick
         options.append(cheap)
+
+    # Airports where only separate-ticket fares were found: shown, but ranked
+    # after every like-for-like option.
+    for origin, g in gathered_st.items():
+        if origin in done:
+            continue
+        opt = cheapest(*g)
+        if opt is None:
+            continue
+        opt.ordinary_tickets = False
+        opt.warnings.insert(0, "Only separate-ticket fares found from this airport")
+        reasons.pop(origin, None)
+        options.append(opt)
+
+    for o in options:
+        o.google_url = google_url(o.origin)
 
     # Drop a quicker option that another airport beats on both price and time.
     pool = [(x.total, x.door_to_door_hours, x.origin) for x in options] + \
@@ -710,13 +773,17 @@ def search_alt_origins(
 
     home_opt = next((o for o in options if o.is_home), None)
     if home_opt:
+        # Separate-ticket fares are compared with the best home fare of any kind.
+        home_any = home_opt.self_transfer_deal or home_opt
         for o in options:
-            o.savings_vs_home = round(home_opt.total - o.total, 2)
-            o.extra_hours_vs_home = round(o.door_to_door_hours - home_opt.door_to_door_hours, 1)
-            if o.faster:
-                o.faster.savings_vs_home = round(home_opt.total - o.faster.total, 2)
-                o.faster.extra_hours_vs_home = round(o.faster.door_to_door_hours - home_opt.door_to_door_hours, 1)
-    options.sort(key=lambda o: o.total)
+            base = home_opt if o.ordinary_tickets and home_opt.ordinary_tickets else home_any
+            pairs = [(o, base), (o.faster, base), (o.self_transfer_deal, home_any)]
+            for x, ref in pairs:
+                if x:
+                    x.savings_vs_home = round(ref.total - x.total, 2)
+                    x.extra_hours_vs_home = round(x.door_to_door_hours - ref.door_to_door_hours, 1)
+    # like-for-like tickets first, then cheapest
+    options.sort(key=lambda o: (not o.ordinary_tickets, o.total))
 
     return {
         "home": home,
@@ -767,6 +834,12 @@ if __name__ == "__main__":
             print(f"  {o['origin']:4} {o['total']:7.0f} {r['currency']}  save {s:>6}  {x:>7}  {route}")
             for w in o["warnings"]:
                 print(f"         ! {w}")
+            if o.get("self_transfer_deal"):
+                d = o["self_transfer_deal"]
+                print(f"         separate tickets: {d['total']:.0f} {r['currency']} in {d['door_to_door_hours']:.1f}h  "
+                      + " | ".join(f"{l['kind']} {l['route']} {l['price']:.0f}" for l in d["legs"]))
+            if not o.get("ordinary_tickets", True):
+                print("         (separate-ticket fares only)")
             if o.get("faster"):
                 q = o["faster"]
                 print(f"         faster: {q['total']:.0f} {r['currency']} in {q['door_to_door_hours']:.1f}h  "
